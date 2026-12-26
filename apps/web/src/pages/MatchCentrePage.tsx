@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { ArrowLeft, Bell, BellOff, Wifi, WifiOff } from 'lucide-react';
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { AiSummaryCard } from '../components/AiSummaryCard';
 import { AskMatchPanel } from '../components/AskMatchPanel';
@@ -9,6 +9,7 @@ import { MatchLeaderboardPanel } from '../components/MatchLeaderboardPanel';
 import { PredictionPanel } from '../components/PredictionPanel';
 import { useMatchSocket } from '../hooks/useMatchSocket';
 import { api } from '../lib/api';
+import { showWicketNotification } from '../lib/notifications';
 
 type MainTab = 'commentary' | 'scorecard' | 'summary';
 type MobileTab = 'commentary' | 'scorecard' | 'predict' | 'chat' | 'ask' | 'summary';
@@ -40,13 +41,29 @@ export function MatchCentrePage() {
   const [mainTab, setMainTab] = useState<MainTab>('commentary');
   const [mobileTab, setMobileTab] = useState<MobileTab>('commentary');
 
+  const [isOnline, setIsOnline] = useState(
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
   const matchQuery = useQuery({
     queryKey: ['match', id],
     queryFn: () => api.getMatch(id!),
     enabled: Boolean(id),
+    networkMode: 'offlineFirst',
     refetchInterval: (query) => {
       const m = query.state.data?.match;
-      if (!m || m.status !== 'live') return false;
+      if (!m || m.status !== 'live' || !isOnline) return false;
       return wsStatus === 'reconnecting' || wsStatus === 'disconnected' ? 5000 : false;
     },
   });
@@ -58,12 +75,8 @@ export function MatchCentrePage() {
 
   const handleWicketAlert = useCallback(
     (ball: { batter: string; bowler: string; wicketType: string | null }) => {
-      if (!wicketAlerts || typeof Notification === 'undefined') return;
-      if (Notification.permission === 'granted') {
-        new Notification('WICKET!', {
-          body: `${ball.batter} out (${ball.wicketType ?? 'out'}) b ${ball.bowler}`,
-        });
-      }
+      if (!wicketAlerts) return;
+      void showWicketNotification(ball);
     },
     [wicketAlerts],
   );
@@ -208,6 +221,15 @@ export function MatchCentrePage() {
                     {wsStatus === 'reconnecting' ? 'Reconnecting...' : 'Fallback Poll'}
                   </>
                 )}
+              </span>
+            )}
+
+            {!isOnline && (
+              <span
+                role="status"
+                className="px-2 py-1 rounded text-[11px] font-bold uppercase bg-amber-950/80 text-amber-300 border border-amber-600/60"
+              >
+                Stale (Offline Cache)
               </span>
             )}
 

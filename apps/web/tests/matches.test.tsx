@@ -435,4 +435,254 @@ describe('Phase 2 frontend match listing, centre & admin controls', () => {
       );
     });
   });
+
+  it('reconciles seq gaps by applying fetched balls in order and resets lastSeq on matchId change', async () => {
+    const openedUrls: string[] = [];
+    let activeSocket: {
+      onopen: (() => void) | null;
+      onmessage: ((e: { data: string }) => void) | null;
+      close: () => void;
+    } | null = null;
+
+    vi.stubGlobal(
+      'WebSocket',
+      class MockWebSocket {
+        onopen: (() => void) | null = null;
+        onmessage: ((e: { data: string }) => void) | null = null;
+        onclose: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor(url: string) {
+          openedUrls.push(url);
+          // eslint-disable-next-line @typescript-eslint/no-this-alias
+          activeSocket = this;
+        }
+        close() {}
+      },
+    );
+
+    const makeMatchPayload = (id: string, title: string, seq: number, commentary: string) => ({
+      match: {
+        id,
+        title,
+        teamA: 'India',
+        teamB: 'Australia',
+        status: 'live',
+        source: 'SIMULATOR',
+        tournament: 'Demo Cup',
+        venue: 'Wankhede',
+        oversLimit: 20,
+        maxWickets: 10,
+        currentInnings: 1,
+        winner: null,
+        resultText: null,
+        simStatus: 'running',
+        simIntervalMs: 3000,
+        syncEnabled: false,
+        lastSyncedAt: null,
+        syncError: null,
+        innings: [
+          {
+            id: `inn-${id}`,
+            inningsNumber: 1,
+            battingTeam: 'India',
+            bowlingTeam: 'Australia',
+            runs: 4,
+            wickets: 0,
+            overs: '0.1',
+            runRate: 24,
+            isCompleted: false,
+            targetRuns: null,
+            extrasTotal: 0,
+            wides: 0,
+            noBalls: 0,
+            byes: 0,
+            legByes: 0,
+            strikerName: 'IND Opener 1',
+            nonStrikerName: 'IND Opener 2',
+            bowlerName: 'AUS Bowler 8',
+            battingCard: [],
+            bowlingCard: [],
+          },
+        ],
+        recentBalls: [
+          {
+            id: `b-${id}-${seq}`,
+            matchId: id,
+            inningsId: `inn-${id}`,
+            seq,
+            over: 0,
+            ballInOver: 1,
+            batter: 'IND Opener 1',
+            nonStriker: 'IND Opener 2',
+            bowler: 'AUS Bowler 8',
+            runs: 4,
+            extraRuns: 0,
+            totalRuns: 4,
+            extraType: null,
+            isWicket: false,
+            wicketType: null,
+            dismissedPlayer: null,
+            isLegal: true,
+            commentary,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      },
+    });
+
+    let gapFetched = false;
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+      if (url.includes('/api/matches/m1/balls')) {
+        gapFetched = true;
+        return {
+          ok: true,
+          json: async () => ({
+            balls: [
+              {
+                id: 'b-m1-2',
+                matchId: 'm1',
+                inningsId: 'inn-m1',
+                seq: 2,
+                over: 0,
+                ballInOver: 2,
+                batter: 'IND Opener 1',
+                nonStriker: 'IND Opener 2',
+                bowler: 'AUS Bowler 8',
+                runs: 2,
+                extraRuns: 0,
+                totalRuns: 2,
+                extraType: null,
+                isWicket: false,
+                wicketType: null,
+                dismissedPlayer: null,
+                isLegal: true,
+                commentary: 'Gap ball seq 2 recovered!',
+                createdAt: new Date().toISOString(),
+              },
+            ],
+          }),
+        };
+      }
+      if (url.includes('/api/matches/m2')) {
+        return {
+          ok: true,
+          json: async () => makeMatchPayload('m2', 'England vs Pakistan', 1, 'Match 2 Ball 1'),
+        };
+      }
+      const payload = makeMatchPayload('m1', 'India vs Australia', 1, 'Match 1 Ball 1');
+      if (gapFetched) {
+        payload.match.recentBalls.push(
+          {
+            id: 'b-m1-2',
+            matchId: 'm1',
+            inningsId: 'inn-m1',
+            seq: 2,
+            over: 0,
+            ballInOver: 2,
+            batter: 'IND Opener 1',
+            nonStriker: 'IND Opener 2',
+            bowler: 'AUS Bowler 8',
+            runs: 2,
+            extraRuns: 0,
+            totalRuns: 2,
+            extraType: null,
+            isWicket: false,
+            wicketType: null,
+            dismissedPlayer: null,
+            isLegal: true,
+            commentary: 'Gap ball seq 2 recovered!',
+            createdAt: new Date().toISOString(),
+          },
+          {
+            id: 'b-m1-3',
+            matchId: 'm1',
+            inningsId: 'inn-m1',
+            seq: 3,
+            over: 0,
+            ballInOver: 3,
+            batter: 'IND Opener 1',
+            nonStriker: 'IND Opener 2',
+            bowler: 'AUS Bowler 8',
+            runs: 6,
+            extraRuns: 0,
+            totalRuns: 6,
+            extraType: null,
+            isWicket: false,
+            wicketType: null,
+            dismissedPlayer: null,
+            isLegal: true,
+            commentary: 'Live ball seq 3',
+            createdAt: new Date().toISOString(),
+          },
+        );
+      }
+      return {
+        ok: true,
+        json: async () => payload,
+      };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const view = renderWithRouter('/matches/m1');
+    await screen.findByRole('heading', { name: 'India vs Australia' });
+
+    // Trigger seq gap (seq 1 -> seq 3)
+    activeSocket!.onmessage?.({
+      data: JSON.stringify({
+        type: 'ball',
+        matchId: 'm1',
+        seq: 3,
+        inningsNumber: 1,
+        ball: {
+          id: 'b-m1-3',
+          matchId: 'm1',
+          inningsId: 'inn-m1',
+          seq: 3,
+          over: 0,
+          ballInOver: 3,
+          batter: 'IND Opener 1',
+          nonStriker: 'IND Opener 2',
+          bowler: 'AUS Bowler 8',
+          runs: 6,
+          extraRuns: 0,
+          totalRuns: 6,
+          extraType: null,
+          isWicket: false,
+          wicketType: null,
+          dismissedPlayer: null,
+          isLegal: true,
+          commentary: 'Live ball seq 3',
+          createdAt: new Date().toISOString(),
+        },
+        scoreboard: {
+          status: 'live',
+          currentInnings: 1,
+          runs: 12,
+          wickets: 0,
+          overs: '0.3',
+          runRate: 24,
+          targetRuns: null,
+          strikerName: 'IND Opener 1',
+          nonStrikerName: 'IND Opener 2',
+          bowlerName: 'AUS Bowler 8',
+          resultText: null,
+        },
+      }),
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Gap ball seq 2 recovered!')).toBeInTheDocument();
+      expect(screen.getByText('Live ball seq 3')).toBeInTheDocument();
+    });
+
+    // Navigate to m2 and verify since resets (does NOT use m1's seq=3)
+    view.unmount();
+    renderWithRouter('/matches/m2');
+    await screen.findByRole('heading', { name: 'England vs Pakistan' });
+    await waitFor(() => {
+      const m2Url = openedUrls.find((u) => u.includes('matchId=m2'));
+      expect(m2Url).toBeDefined();
+      expect(m2Url).not.toContain('since=3');
+    });
+  });
 });

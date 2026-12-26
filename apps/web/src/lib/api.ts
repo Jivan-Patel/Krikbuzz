@@ -24,8 +24,9 @@ import type {
   SubmitPredictionResponse,
 } from '@krikbuzz/shared';
 import { useAuthStore } from '../store/auth';
+import { resolveApiBaseUrl } from './url';
 
-const API_BASE_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:4000';
+const API_BASE_URL = resolveApiBaseUrl();
 
 export class ApiClientError extends Error {
   public readonly status: number;

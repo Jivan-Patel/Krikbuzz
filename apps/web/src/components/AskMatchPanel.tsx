@@ -128,26 +128,35 @@ export function AskMatchPanel({ matchId }: AskMatchPanelProps) {
   const handleVoiceAsk = () => {
     const SpeechCtor = getSpeechRecognition();
     if (!SpeechCtor || listening) return;
+    if (typeof window !== 'undefined' && window.isSecureContext === false) {
+      setErrorMsg('Voice input requires HTTPS or localhost.');
+      return;
+    }
     setErrorMsg(null);
-    const recognition = new SpeechCtor();
-    recognition.lang = 'en-IN';
-    recognition.interimResults = false;
-    recognition.maxAlternatives = 1;
-    setListening(true);
-    recognition.onresult = (event) => {
-      const transcript = event.results[0]?.[0]?.transcript?.trim();
-      if (transcript) {
-        submitQuestion(transcript);
-      }
-    };
-    recognition.onerror = () => {
-      setErrorMsg('Voice recognition failed. Please try typing your question.');
+    try {
+      const recognition = new SpeechCtor();
+      recognition.lang = 'en-IN';
+      recognition.interimResults = false;
+      recognition.maxAlternatives = 1;
+      setListening(true);
+      recognition.onresult = (event) => {
+        const transcript = event.results[0]?.[0]?.transcript?.trim();
+        if (transcript) {
+          submitQuestion(transcript);
+        }
+      };
+      recognition.onerror = () => {
+        setErrorMsg('Voice recognition failed. Please try typing your question.');
+        setListening(false);
+      };
+      recognition.onend = () => {
+        setListening(false);
+      };
+      recognition.start();
+    } catch {
+      setErrorMsg('Voice recognition requires HTTPS or a supported browser.');
       setListening(false);
-    };
-    recognition.onend = () => {
-      setListening(false);
-    };
-    recognition.start();
+    }
   };
 
   return (

@@ -17,6 +17,7 @@ export function HomePage() {
   const matchesQuery = useQuery({
     queryKey: ['matches', statusFilter ?? 'all'],
     queryFn: () => api.listMatches(statusFilter),
+    networkMode: 'offlineFirst',
     refetchInterval: 15000,
   });
 

@@ -7,13 +7,27 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'autoUpdate',
+      includeAssets: ['icons/icon-192.png', 'icons/icon-512.png'],
       manifest: {
         name: 'Krikbuzz Live',
         short_name: 'Krikbuzz',
-        description: 'Real-time cricket scores, predictions, chat, and Gemini AI insights',
-        theme_color: '#070b12',
-        background_color: '#070b12',
+        description: 'Real-time cricket scores, predictions, chat, and match insights',
+        theme_color: '#00875A',
+        background_color: '#F3F4F6',
         display: 'standalone',
+        icons: [
+          {
+            src: '/icons/icon-192.png',
+            sizes: '192x192',
+            type: 'image/png',
+          },
+          {
+            src: '/icons/icon-512.png',
+            sizes: '512x512',
+            type: 'image/png',
+            purpose: 'any maskable',
+          },
+        ],
       },
       workbox: {
         // Never intercept or cache API/auth/chat/admin endpoints
@@ -27,6 +41,9 @@ export default defineConfig({
             options: {
               cacheName: 'public-scorecards-v1',
               networkTimeoutSeconds: 3,
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
               expiration: {
                 maxEntries: 30,
                 maxAgeSeconds: 3600,
