@@ -4,10 +4,12 @@ import type {
   ChatHistoryResponse,
   MatchAiResponse,
   MatchDetailResponse,
+  WsScoreboardSnapshot,
   WsServerMessage,
 } from '@krikbuzz/shared';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
+import { resolveWsBaseUrl } from '../lib/url';
 
 export type WsConnectionStatus =
   | 'idle'
@@ -16,7 +18,20 @@ export type WsConnectionStatus =
   | 'reconnecting'
   | 'disconnected';
 
-const WS_BASE_URL = import.meta.env.VITE_WS_URL ?? 'ws://localhost:4001';
+const WS_BASE_URL = resolveWsBaseUrl();
+
+function mergeBallsOrdered(existing: BallEventDto[], incoming: BallEventDto[]): BallEventDto[] {
+  const bySeq = new Map<number, BallEventDto>();
+  for (const b of existing) {
+    bySeq.set(b.seq, b);
+  }
+  for (const b of incoming) {
+    bySeq.set(b.seq, b);
+  }
+  return Array.from(bySeq.values())
+    .sort((a, b) => a.seq - b.seq)
+    .slice(-30);
+}
 
 export function useMatchSocket(
   matchId: string | undefined,
@@ -26,10 +41,18 @@ export function useMatchSocket(
 ): WsConnectionStatus {
   const queryClient = useQueryClient();
   const [status, setStatus] = useState<WsConnectionStatus>('idle');
+  const prevMatchIdRef = useRef<string | undefined>(matchId);
   const lastSeqRef = useRef<number>(initialLastSeq);
   const retryCountRef = useRef<number>(0);
   const onWicketRef = useRef(onWicket);
   onWicketRef.current = onWicket;
+
+  // Reset sequence and retry state immediately when matchId changes
+  if (prevMatchIdRef.current !== matchId) {
+    prevMatchIdRef.current = matchId;
+    lastSeqRef.current = initialLastSeq;
+    retryCountRef.current = 0;
+  }
 
   useEffect(() => {
     if (initialLastSeq > lastSeqRef.current) {
@@ -43,9 +66,56 @@ export function useMatchSocket(
       return;
     }
 
+    retryCountRef.current = 0;
     let cancelled = false;
     let socket: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const applyBallToQuery = (
+      ball: BallEventDto,
+      scoreboard?: WsScoreboardSnapshot,
+      inningsNumber?: number,
+    ) => {
+      queryClient.setQueryData<MatchDetailResponse>(['match', matchId], (prev) => {
+        if (!prev) return prev;
+        const prevMatch = prev.match;
+        const updatedBalls = mergeBallsOrdered(prevMatch.recentBalls, [ball]);
+
+        const updatedInnings =
+          scoreboard && inningsNumber !== undefined
+            ? prevMatch.innings.map((inn) =>
+                inn.inningsNumber === inningsNumber
+                  ? {
+                      ...inn,
+                      runs: scoreboard.runs,
+                      wickets: scoreboard.wickets,
+                      overs: scoreboard.overs,
+                      runRate: scoreboard.runRate,
+                      targetRuns: scoreboard.targetRuns,
+                      strikerName: scoreboard.strikerName,
+                      nonStrikerName: scoreboard.nonStrikerName,
+                      bowlerName: scoreboard.bowlerName,
+                    }
+                  : inn,
+              )
+            : prevMatch.innings;
+
+        return {
+          match: {
+            ...prevMatch,
+            ...(scoreboard
+              ? {
+                  status: scoreboard.status,
+                  currentInnings: scoreboard.currentInnings,
+                  resultText: scoreboard.resultText,
+                }
+              : {}),
+            innings: updatedInnings,
+            recentBalls: updatedBalls,
+          },
+        };
+      });
+    };
 
     const connect = () => {
       if (cancelled) return;
@@ -121,6 +191,8 @@ export function useMatchSocket(
               void queryClient.invalidateQueries({ queryKey: ['match', matchId, 'ai'] });
             } else {
               void queryClient.invalidateQueries({ queryKey: ['match', matchId] });
+              void queryClient.invalidateQueries({ queryKey: ['match', matchId, 'predictions', 'me'] });
+              void queryClient.invalidateQueries({ queryKey: ['match', matchId, 'ai'] });
             }
             return;
           }
@@ -129,7 +201,6 @@ export function useMatchSocket(
               lastSeqRef.current = data.lastSeq;
             }
             if (data.truncated) {
-              // More than 200 missed balls: fetch authoritative snapshot via REST
               void queryClient.invalidateQueries({ queryKey: ['match', matchId] });
             }
             return;
@@ -142,53 +213,43 @@ export function useMatchSocket(
           }
 
           if (data.seq > lastSeqRef.current + 1) {
-            // Sequence gap detected: reconcile via REST
-            void api.getBalls(matchId, lastSeqRef.current).then(() => {
-              void queryClient.invalidateQueries({ queryKey: ['match', matchId] });
-            });
+            const gapSince = lastSeqRef.current;
+            void api
+              .getBalls(matchId, gapSince)
+              .then(({ balls }) => {
+                if (cancelled) return;
+                const ordered = balls
+                  .filter((b) => b.seq > gapSince && b.seq < data.seq)
+                  .sort((a, b) => a.seq - b.seq);
+                if (ordered.length > 0) {
+                  queryClient.setQueryData<MatchDetailResponse>(['match', matchId], (prev) => {
+                    if (!prev) return prev;
+                    return {
+                      match: {
+                        ...prev.match,
+                        recentBalls: mergeBallsOrdered(prev.match.recentBalls, ordered),
+                      },
+                    };
+                  });
+                }
+                void queryClient.invalidateQueries({ queryKey: ['match', matchId] });
+              })
+              .catch(() => {
+                void queryClient.invalidateQueries({ queryKey: ['match', matchId] });
+              });
           }
 
           lastSeqRef.current = data.seq;
 
+          applyBallToQuery(data.ball, data.scoreboard, data.inningsNumber);
+
           if (data.ball.isWicket) {
-            onWicketRef.current?.(data.ball);
+            try {
+              onWicketRef.current?.(data.ball);
+            } catch {
+              // Notification errors must never stop a ball from rendering
+            }
           }
-
-          queryClient.setQueryData<MatchDetailResponse>(['match', matchId], (prev) => {
-            if (!prev) return prev;
-            const prevMatch = prev.match;
-            const exists = prevMatch.recentBalls.some((b) => b.seq === data.seq);
-            const updatedBalls = exists
-              ? prevMatch.recentBalls
-              : [...prevMatch.recentBalls, data.ball].slice(-30);
-
-            const updatedInnings = prevMatch.innings.map((inn) =>
-              inn.inningsNumber === data.inningsNumber
-                ? {
-                    ...inn,
-                    runs: data.scoreboard.runs,
-                    wickets: data.scoreboard.wickets,
-                    overs: data.scoreboard.overs,
-                    runRate: data.scoreboard.runRate,
-                    targetRuns: data.scoreboard.targetRuns,
-                    strikerName: data.scoreboard.strikerName,
-                    nonStrikerName: data.scoreboard.nonStrikerName,
-                    bowlerName: data.scoreboard.bowlerName,
-                  }
-                : inn,
-            );
-
-            return {
-              match: {
-                ...prevMatch,
-                status: data.scoreboard.status,
-                currentInnings: data.scoreboard.currentInnings,
-                resultText: data.scoreboard.resultText,
-                innings: updatedInnings,
-                recentBalls: updatedBalls,
-              },
-            };
-          });
 
           // Refresh full scorecard when an over or match completes
           if (data.ball.ballInOver === 6 || data.scoreboard.status === 'completed') {

@@ -249,7 +249,7 @@ describe('Realtime WebSocket Server (PostgreSQL)', () => {
     });
   });
 
-  it('marks sync_complete as truncated when more than 200 missed balls exist', async () => {
+  it('pages through more than 200 missed balls until caught up', async () => {
     const match = await prisma.match.create({
       data: {
         title: 'Long Match',
@@ -284,13 +284,249 @@ describe('Realtime WebSocket Server (PostgreSQL)', () => {
     const { ws, messages } = await connectClient(`matchId=${match.id}&since=0`);
     await waitFor(() => messages.some((m) => m.type === 'sync_complete'));
 
+    const ballMsgs = messages.filter((m): m is WsBallEvent => m.type === 'ball');
+    expect(ballMsgs).toHaveLength(205);
+    expect(ballMsgs[0]?.seq).toBe(1);
+    expect(ballMsgs[204]?.seq).toBe(205);
+
     const syncMsg = messages.find((m) => m.type === 'sync_complete');
     expect(syncMsg).toEqual({
       type: 'sync_complete',
       matchId: match.id,
-      lastSeq: 200,
-      truncated: true,
+      lastSeq: 205,
     });
+
+    ws.close();
+  });
+
+  it('buffers live balls arriving mid-replay and flushes them in seq order without duplicates', async () => {
+    const match = await prisma.match.create({
+      data: {
+        title: 'Mid-Replay Buffer Match',
+        teamA: 'Team A',
+        teamB: 'Team B',
+        status: 'live',
+        source: 'SIMULATOR',
+        nextSeq: 3,
+      },
+    });
+    const innings = await prisma.innings.create({
+      data: {
+        matchId: match.id,
+        inningsNumber: 1,
+        battingTeam: 'Team A',
+        bowlingTeam: 'Team B',
+      },
+    });
+    await prisma.ball.createMany({
+      data: [1, 2].map((seq) => ({
+        matchId: match.id,
+        inningsId: innings.id,
+        seq,
+        over: 0,
+        ballInOver: seq,
+        batter: 'Batter 1',
+        bowler: 'Bowler 1',
+        runs: 1,
+        totalRuns: 1,
+      })),
+    });
+
+    // Delay prisma.ball.findMany slightly so a live broadcast arrives while replay is in flight
+    const originalFindMany = prisma.ball.findMany;
+    let injectedMidReplay = false;
+    (prisma.ball as unknown as Record<string, unknown>).findMany = async (args: unknown) => {
+      const rows = await (originalFindMany as (a: unknown) => Promise<unknown[]>).call(
+        prisma.ball,
+        args,
+      );
+      if (!injectedMidReplay) {
+        injectedMidReplay = true;
+        const makeLive = (seq: number): WsBallEvent => ({
+          type: 'ball',
+          matchId: match.id,
+          seq,
+          inningsNumber: 1,
+          ball: {
+            id: `live-${seq}`,
+            matchId: match.id,
+            inningsId: innings.id,
+            seq,
+            over: 0,
+            ballInOver: seq,
+            batter: 'Batter 1',
+            nonStriker: 'Batter 2',
+            bowler: 'Bowler 1',
+            runs: 4,
+            extraRuns: 0,
+            totalRuns: 4,
+            extraType: null,
+            isWicket: false,
+            wicketType: null,
+            dismissedPlayer: null,
+            isLegal: true,
+            commentary: `Live ${seq}`,
+            createdAt: new Date().toISOString(),
+          },
+          scoreboard: {
+            status: 'live',
+            currentInnings: 1,
+            runs: 6,
+            wickets: 0,
+            overs: '0.3',
+            runRate: 12,
+            targetRuns: null,
+            strikerName: 'Batter 1',
+            nonStrikerName: 'Batter 2',
+            bowlerName: 'Bowler 1',
+            resultText: null,
+          },
+        });
+        // Broadcast duplicate seq 2 and new seq 3 mid-replay
+        await fetch(`${baseHttpUrl}/internal/broadcast`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-internal-secret': env.INTERNAL_API_SECRET,
+          },
+          body: JSON.stringify(makeLive(2)),
+        });
+        await fetch(`${baseHttpUrl}/internal/broadcast`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-internal-secret': env.INTERNAL_API_SECRET,
+          },
+          body: JSON.stringify(makeLive(3)),
+        });
+      }
+      return rows;
+    };
+
+    try {
+      const { ws, messages } = await connectClient(`matchId=${match.id}&since=0`);
+      await waitFor(() => messages.some((m) => m.type === 'sync_complete'));
+
+      const ballSeqs = messages
+        .filter((m): m is WsBallEvent => m.type === 'ball')
+        .map((m) => m.seq);
+      expect(ballSeqs).toEqual([1, 2, 3]);
+      expect(messages[messages.length - 1]).toEqual({
+        type: 'sync_complete',
+        matchId: match.id,
+        lastSeq: 3,
+      });
+
+      ws.close();
+    } finally {
+      (prisma.ball as unknown as Record<string, unknown>).findMany = originalFindMany;
+    }
+  });
+
+  it('replays balls across a loop boundary with accurate per-ball historical scoreboards', async () => {
+    const match = await prisma.match.create({
+      data: {
+        id: 'demo-ws-loop',
+        title: 'Demo Loop WS',
+        teamA: 'India',
+        teamB: 'Australia',
+        status: 'live',
+        source: 'SIMULATOR',
+        currentLoop: 2,
+        currentInnings: 1,
+        nextSeq: 5,
+      },
+    });
+    const innLoop1 = await prisma.innings.create({
+      data: {
+        matchId: match.id,
+        loopNumber: 1,
+        inningsNumber: 1,
+        battingTeam: 'India',
+        bowlingTeam: 'Australia',
+        runs: 10,
+        legalBalls: 2,
+        isCompleted: true,
+      },
+    });
+    const innLoop2 = await prisma.innings.create({
+      data: {
+        matchId: match.id,
+        loopNumber: 2,
+        inningsNumber: 1,
+        battingTeam: 'India',
+        bowlingTeam: 'Australia',
+        runs: 3,
+        legalBalls: 2,
+      },
+    });
+
+    await prisma.ball.createMany({
+      data: [
+        {
+          matchId: match.id,
+          inningsId: innLoop1.id,
+          loopNumber: 1,
+          seq: 1,
+          over: 0,
+          ballInOver: 1,
+          batter: 'L1 Bat 1',
+          bowler: 'L1 Bowl 1',
+          runs: 4,
+          totalRuns: 4,
+        },
+        {
+          matchId: match.id,
+          inningsId: innLoop1.id,
+          loopNumber: 1,
+          seq: 2,
+          over: 0,
+          ballInOver: 2,
+          batter: 'L1 Bat 1',
+          bowler: 'L1 Bowl 1',
+          runs: 6,
+          totalRuns: 6,
+        },
+        {
+          matchId: match.id,
+          inningsId: innLoop2.id,
+          loopNumber: 2,
+          seq: 3,
+          over: 0,
+          ballInOver: 1,
+          batter: 'L2 Bat 1',
+          bowler: 'L2 Bowl 1',
+          runs: 1,
+          totalRuns: 1,
+        },
+        {
+          matchId: match.id,
+          inningsId: innLoop2.id,
+          loopNumber: 2,
+          seq: 4,
+          over: 0,
+          ballInOver: 2,
+          batter: 'L2 Bat 2',
+          bowler: 'L2 Bowl 1',
+          runs: 2,
+          totalRuns: 2,
+        },
+      ],
+    });
+
+    const { ws, messages } = await connectClient(`matchId=${match.id}&since=1`);
+    await waitFor(() => messages.some((m) => m.type === 'sync_complete'));
+
+    const replayed = messages.filter((m): m is WsBallEvent => m.type === 'ball');
+    expect(replayed.map((b) => b.seq)).toEqual([2, 3, 4]);
+    // Ball 2 from Loop 1 carries Loop 1's cumulative score (4 + 6 = 10), not Loop 2's score!
+    expect(replayed[0]?.scoreboard.runs).toBe(10);
+    expect(replayed[0]?.scoreboard.overs).toBe('0.2');
+    // Ball 3 from Loop 2 starts fresh at 1/0 (0.1)
+    expect(replayed[1]?.scoreboard.runs).toBe(1);
+    expect(replayed[1]?.scoreboard.overs).toBe('0.1');
+    expect(replayed[2]?.scoreboard.runs).toBe(3);
+    expect(replayed[2]?.scoreboard.overs).toBe('0.2');
 
     ws.close();
   });
@@ -417,6 +653,138 @@ describe('Realtime WebSocket Server (PostgreSQL)', () => {
     }
     for (let i = 10; i < 50; i++) {
       clients[i]!.ws.close();
+    }
+  });
+
+  it('fans out balls within 1s to 50 clients balanced across two realtime instances', async () => {
+    const server2 = createRealtimeServer();
+    await new Promise<void>((resolve) => {
+      server2.httpServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr2 = server2.httpServer.address();
+    if (!addr2 || typeof addr2 === 'string') {
+      throw new Error('Failed to bind second realtime server');
+    }
+    const baseHttpUrl2 = `http://127.0.0.1:${addr2.port}`;
+    const baseWsUrl2 = `ws://127.0.0.1:${addr2.port}`;
+
+    try {
+      const match = await prisma.match.create({
+        data: {
+          title: 'Two-Instance Fan-Out Match',
+          teamA: 'India',
+          teamB: 'Australia',
+          status: 'live',
+          source: 'SIMULATOR',
+        },
+      });
+      const innings = await prisma.innings.create({
+        data: {
+          matchId: match.id,
+          inningsNumber: 1,
+          battingTeam: 'India',
+          bowlingTeam: 'Australia',
+        },
+      });
+
+      const connectOn = (wsBase: string, query: string) =>
+        new Promise<{ ws: WebSocket; messages: WsServerMessage[] }>((resolve, reject) => {
+          const ws = new WebSocket(`${wsBase}/ws?${query}`);
+          const messages: WsServerMessage[] = [];
+          ws.on('message', (raw) => {
+            messages.push(JSON.parse(String(raw)) as WsServerMessage);
+          });
+          ws.on('open', () => resolve({ ws, messages }));
+          ws.on('error', reject);
+        });
+
+      const clients1 = await Promise.all(
+        Array.from({ length: 25 }, () => connectOn(baseWsUrl, `matchId=${match.id}&since=0`)),
+      );
+      const clients2 = await Promise.all(
+        Array.from({ length: 25 }, () => connectOn(baseWsUrl2, `matchId=${match.id}&since=0`)),
+      );
+      const allClients = [...clients1, ...clients2];
+
+      await Promise.all(
+        allClients.map(({ messages }) =>
+          waitFor(() => messages.some((m) => m.type === 'sync_complete')),
+        ),
+      );
+
+      const event: WsBallEvent = {
+        type: 'ball',
+        matchId: match.id,
+        seq: 1,
+        inningsNumber: 1,
+        ball: {
+          id: 'two-inst-b1',
+          matchId: match.id,
+          inningsId: innings.id,
+          seq: 1,
+          over: 0,
+          ballInOver: 1,
+          batter: 'IND Opener 1',
+          nonStriker: 'IND Opener 2',
+          bowler: 'AUS Bowler 8',
+          runs: 6,
+          extraRuns: 0,
+          totalRuns: 6,
+          extraType: null,
+          isWicket: false,
+          wicketType: null,
+          dismissedPlayer: null,
+          isLegal: true,
+          commentary: 'SIX across both instances!',
+          createdAt: new Date().toISOString(),
+        },
+        scoreboard: {
+          status: 'live',
+          currentInnings: 1,
+          runs: 6,
+          wickets: 0,
+          overs: '0.1',
+          runRate: 36,
+          targetRuns: null,
+          strikerName: 'IND Opener 1',
+          nonStrikerName: 'IND Opener 2',
+          bowlerName: 'AUS Bowler 8',
+          resultText: null,
+        },
+      };
+
+      const t0 = performance.now();
+      await Promise.all([
+        fetch(`${baseHttpUrl}/internal/broadcast`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-internal-secret': env.INTERNAL_API_SECRET,
+          },
+          body: JSON.stringify(event),
+        }),
+        fetch(`${baseHttpUrl2}/internal/broadcast`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-internal-secret': env.INTERNAL_API_SECRET,
+          },
+          body: JSON.stringify(event),
+        }),
+      ]);
+
+      await Promise.all(
+        allClients.map(({ messages }) =>
+          waitFor(() => messages.some((m) => m.type === 'ball' && m.seq === 1)),
+        ),
+      );
+      expect(performance.now() - t0).toBeLessThan(1000);
+
+      for (const { ws } of allClients) {
+        ws.close();
+      }
+    } finally {
+      await server2.close();
     }
   });
 });

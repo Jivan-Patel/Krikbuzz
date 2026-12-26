@@ -15,6 +15,13 @@ interface AliveWebSocket extends WebSocket {
   isAlive?: boolean;
 }
 
+interface ClientSyncState {
+  replaying: boolean;
+  buffer: Array<WsServerMessage & { matchId: string }>;
+}
+
+const REPLAY_PAGE_SIZE = 200;
+
 function formatOvers(legalBalls: number): string {
   return `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`;
 }
@@ -32,6 +39,7 @@ function sendJson(ws: WebSocket, message: WsServerMessage): void {
 
 export function createRealtimeServer() {
   const rooms = new Map<string, Set<AliveWebSocket>>();
+  const syncStates = new WeakMap<AliveWebSocket, ClientSyncState>();
 
   function addToRoom(matchId: string, ws: AliveWebSocket): void {
     let set = rooms.get(matchId);
@@ -57,6 +65,12 @@ export function createRealtimeServer() {
     const payload = JSON.stringify(event);
     let delivered = 0;
     for (const client of set) {
+      const state = syncStates.get(client);
+      if (state?.replaying) {
+        state.buffer.push(event);
+        delivered++;
+        continue;
+      }
       if (client.readyState === WebSocket.OPEN) {
         client.send(payload);
         delivered++;
@@ -178,7 +192,7 @@ export function createRealtimeServer() {
       const match = await prisma.match.findUnique({
         where: { id: matchId },
         include: {
-          innings: { orderBy: { inningsNumber: 'asc' } },
+          innings: { orderBy: [{ loopNumber: 'asc' }, { inningsNumber: 'asc' }] },
         },
       });
 
@@ -192,78 +206,139 @@ export function createRealtimeServer() {
         return;
       }
 
+      const syncState: ClientSyncState = { replaying: true, buffer: [] };
+      syncStates.set(ws, syncState);
       addToRoom(matchId, ws);
       ws.on('close', () => removeFromRoom(matchId, ws));
       ws.on('error', () => removeFromRoom(matchId, ws));
 
-      // Replay missed ball events in ascending seq order
-      const missedBalls = await prisma.ball.findMany({
-        where: {
-          matchId,
-          seq: { gt: since },
-        },
-        orderBy: { seq: 'asc' },
-        take: 200,
-      });
+      // Track cumulative (runs, wickets, legalBalls) per inningsId so every replayed ball
+      // carries its own historical scoreboard rather than the current live scoreboard.
+      const inningsProgress = new Map<
+        string,
+        { runs: number; wickets: number; legalBalls: number }
+      >();
 
-      const activeInnings =
-        match.innings.find((i) => i.inningsNumber === match.currentInnings) ??
-        match.innings[match.innings.length - 1];
+      async function getInningsProgress(inningsId: string) {
+        let prog = inningsProgress.get(inningsId);
+        if (prog) return prog;
 
-      const scoreboard: WsScoreboardSnapshot = {
-        status: match.status,
-        currentInnings: match.currentInnings,
-        runs: activeInnings?.runs ?? 0,
-        wickets: activeInnings?.wickets ?? 0,
-        overs: formatOvers(activeInnings?.legalBalls ?? 0),
-        runRate: calculateRunRate(activeInnings?.runs ?? 0, activeInnings?.legalBalls ?? 0),
-        targetRuns: activeInnings?.targetRuns ?? null,
-        strikerName: activeInnings?.strikerName ?? null,
-        nonStrikerName: activeInnings?.nonStrikerName ?? null,
-        bowlerName: activeInnings?.bowlerName ?? null,
-        resultText: match.resultText,
-      };
-
-      let lastSeq = since;
-      for (const ball of missedBalls) {
-        const inn = match.innings.find((i) => i.id === ball.inningsId);
-        const event: WsBallEvent = {
-          type: 'ball',
-          matchId,
-          seq: ball.seq,
-          inningsNumber: inn?.inningsNumber ?? match.currentInnings,
-          ball: {
-            id: ball.id,
-            matchId: ball.matchId,
-            inningsId: ball.inningsId,
-            seq: ball.seq,
-            over: ball.over,
-            ballInOver: ball.ballInOver,
-            batter: ball.batter,
-            nonStriker: ball.nonStriker,
-            bowler: ball.bowler,
-            runs: ball.runs,
-            extraRuns: ball.extraRuns,
-            totalRuns: ball.totalRuns,
-            extraType: ball.extraType,
-            isWicket: ball.isWicket,
-            wicketType: ball.wicketType,
-            dismissedPlayer: ball.dismissedPlayer,
-            isLegal: ball.isLegal,
-            commentary: ball.commentary,
-            createdAt: ball.createdAt.toISOString(),
-          },
-          scoreboard,
-        };
-        sendJson(ws, event);
-        lastSeq = ball.seq;
+        if (since > 0) {
+          const prior = await prisma.ball.findMany({
+            where: { matchId, inningsId, seq: { lte: since } },
+            select: { totalRuns: true, isWicket: true, isLegal: true },
+          });
+          prog = {
+            runs: prior.reduce((acc, b) => acc + b.totalRuns, 0),
+            wickets: prior.reduce((acc, b) => acc + (b.isWicket ? 1 : 0), 0),
+            legalBalls: prior.reduce((acc, b) => acc + (b.isLegal ? 1 : 0), 0),
+          };
+        } else {
+          prog = { runs: 0, wickets: 0, legalBalls: 0 };
+        }
+        inningsProgress.set(inningsId, prog);
+        return prog;
       }
+
+      // Page through all missed balls until caught up
+      let cursorSeq = since;
+      let lastSeq = since;
+
+      while (true) {
+        const page = await prisma.ball.findMany({
+          where: {
+            matchId,
+            seq: { gt: cursorSeq },
+          },
+          orderBy: { seq: 'asc' },
+          take: REPLAY_PAGE_SIZE,
+        });
+
+        if (page.length === 0) break;
+
+        for (const ball of page) {
+          const inn = match.innings.find((i) => i.id === ball.inningsId);
+          const prog = await getInningsProgress(ball.inningsId);
+          prog.runs += ball.totalRuns;
+          if (ball.isWicket) prog.wickets += 1;
+          if (ball.isLegal) prog.legalBalls += 1;
+
+          const inningsNumber = inn?.inningsNumber ?? match.currentInnings;
+          const isFinalMatchBall =
+            match.status === 'completed' && ball.seq >= match.nextSeq - 1;
+
+          const scoreboard: WsScoreboardSnapshot = {
+            status: isFinalMatchBall ? match.status : 'live',
+            currentInnings: inningsNumber,
+            runs: prog.runs,
+            wickets: prog.wickets,
+            overs: formatOvers(prog.legalBalls),
+            runRate: calculateRunRate(prog.runs, prog.legalBalls),
+            targetRuns: inn?.targetRuns ?? null,
+            strikerName: ball.batter,
+            nonStrikerName: ball.nonStriker,
+            bowlerName: ball.bowler,
+            resultText: isFinalMatchBall ? match.resultText : null,
+          };
+
+          const event: WsBallEvent = {
+            type: 'ball',
+            matchId,
+            seq: ball.seq,
+            inningsNumber,
+            ball: {
+              id: ball.id,
+              matchId: ball.matchId,
+              inningsId: ball.inningsId,
+              seq: ball.seq,
+              over: ball.over,
+              ballInOver: ball.ballInOver,
+              batter: ball.batter,
+              nonStriker: ball.nonStriker,
+              bowler: ball.bowler,
+              runs: ball.runs,
+              extraRuns: ball.extraRuns,
+              totalRuns: ball.totalRuns,
+              extraType: ball.extraType,
+              isWicket: ball.isWicket,
+              wicketType: ball.wicketType,
+              dismissedPlayer: ball.dismissedPlayer,
+              isLegal: ball.isLegal,
+              commentary: ball.commentary,
+              createdAt: ball.createdAt.toISOString(),
+            },
+            scoreboard,
+          };
+          sendJson(ws, event);
+          cursorSeq = ball.seq;
+          lastSeq = ball.seq;
+        }
+
+        if (page.length < REPLAY_PAGE_SIZE) break;
+      }
+
+      // Flush buffered live events that arrived mid-replay, deduplicated and ordered by seq
+      const bufferedBalls = syncState.buffer
+        .filter((e): e is WsBallEvent => e.type === 'ball')
+        .sort((a, b) => a.seq - b.seq);
+      const bufferedOthers = syncState.buffer.filter((e) => e.type !== 'ball');
+
+      for (const ballEvent of bufferedBalls) {
+        if (ballEvent.seq <= lastSeq) continue;
+        sendJson(ws, ballEvent);
+        lastSeq = ballEvent.seq;
+      }
+      for (const otherEvent of bufferedOthers) {
+        sendJson(ws, otherEvent);
+      }
+
+      syncState.buffer = [];
+      syncState.replaying = false;
 
       sendJson(ws, {
         type: 'sync_complete',
         matchId,
         lastSeq,
-        ...(missedBalls.length === 200 ? { truncated: true } : {}),
       });
     } catch {
       sendJson(ws, {
