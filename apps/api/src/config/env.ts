@@ -29,7 +29,7 @@ const envSchema = z.object({
   GEMINI_CHAT_MODERATION: z
     .string()
     .optional()
-    .transform((v) => v === 'true'),
+    .transform((v) => v !== 'false'),
 });
 
 const parsed = envSchema.safeParse(process.env);

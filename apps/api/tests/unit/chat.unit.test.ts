@@ -3,10 +3,18 @@ import { LocalRuleModerator } from '../../src/chat/moderator.js';
 import { ChatRateLimiter, DuplicateMessageGuard } from '../../src/chat/rateLimiter.js';
 
 describe('chat moderation & rate limiting', () => {
-  it('blocks abusive terms, URLs, and repetitive spam', async () => {
+  it('blocks English/Hindi/Hinglish abuse, obfuscated terms, threats, URLs, and spam while allowing cricket talk', async () => {
     const mod = new LocalRuleModerator();
     expect((await mod.moderate('What a six!')).allowed).toBe(true);
+    expect((await mod.moderate('what a scam of a review')).allowed).toBe(true);
+    expect((await mod.moderate('Classic cover drive on glass pitch')).allowed).toBe(true);
+
     expect((await mod.moderate('You are an idiot')).allowed).toBe(false);
+    expect((await mod.moderate('you are a chutiya')).allowed).toBe(false);
+    expect((await mod.moderate('madarchod team')).allowed).toBe(false);
+    expect((await mod.moderate('kill yourself loser')).allowed).toBe(false);
+    expect((await mod.moderate('f u c k you')).allowed).toBe(false);
+    expect((await mod.moderate('F.U.C.K.!! fuuuuck chu7iyaaa')).allowed).toBe(false);
     expect((await mod.moderate('Check https://spam.example')).allowed).toBe(false);
     expect((await mod.moderate('aaaaaaaaaaaaaaa')).allowed).toBe(false);
   });

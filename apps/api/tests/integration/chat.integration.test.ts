@@ -106,15 +106,33 @@ describe('Live Fan Chat integration (PostgreSQL)', () => {
   });
 
   it('enforces 5-messages-in-10s rate limit (429), duplicate guard, and 422 moderation', async () => {
-    // Abusive message -> 422
-    const abusive = await request(app)
+    // Abusive / Hinglish / threat / obfuscated messages -> 422
+    for (const badText of [
+      'You are an idiot',
+      'you are a chutiya',
+      'madarchod team',
+      'kill yourself loser',
+      'f u c k you',
+    ]) {
+      const abusive = await request(app)
+        .post(`/api/matches/${matchId}/chat`)
+        .set('Authorization', `Bearer ${fanToken}`)
+        .send({ text: badText });
+      expect(abusive.status).toBe(422);
+      expect(abusive.body.error.code).toBe('MODERATION_BLOCKED');
+      chatRateLimiter.reset();
+      duplicateMessageGuard.reset();
+    }
+
+    // Innocent cricket talk passes -> 201
+    const innocent = await request(app)
       .post(`/api/matches/${matchId}/chat`)
       .set('Authorization', `Bearer ${fanToken}`)
-      .send({ text: 'You are an idiot' });
-    expect(abusive.status).toBe(422);
-    expect(abusive.body.error.code).toBe('MODERATION_BLOCKED');
+      .send({ text: 'what a scam of a review' });
+    expect(innocent.status).toBe(201);
 
     chatRateLimiter.reset();
+    duplicateMessageGuard.reset();
 
     // 5 distinct messages succeed
     for (let i = 1; i <= 5; i++) {

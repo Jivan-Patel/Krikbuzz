@@ -1,5 +1,12 @@
 import type { AskMatchResponse, MatchAiResponse } from '@krikbuzz/shared';
 import { logAiUsage } from '../ai/aiWorker.js';
+import {
+  collectAllowedNumbers,
+  findUnsupportedNumbers,
+  isPredictionQuestion,
+  isPromptInjection,
+  tryAnswerDeterministic,
+} from '../ai/groundedAsk.js';
 import { buildAskMatchPrompt, PROMPT_VERSIONS } from '../ai/prompts.js';
 import { AiProviderError, getAiProvider } from '../ai/provider.js';
 import { ChatRateLimiter } from '../chat/rateLimiter.js';
@@ -17,7 +24,7 @@ export function clearAskCache(): void {
 export async function getMatchAiData(matchId: string): Promise<MatchAiResponse> {
   const match = await prisma.match.findUnique({
     where: { id: matchId },
-    select: { id: true },
+    select: { id: true, currentLoop: true },
   });
   if (!match) {
     throw new AppError(404, 'MATCH_NOT_FOUND', 'Match not found');
@@ -29,7 +36,7 @@ export async function getMatchAiData(matchId: string): Promise<MatchAiResponse> 
       orderBy: { ballSeq: 'asc' },
     }),
     prisma.aiSummary.findMany({
-      where: { matchId },
+      where: { matchId, loopNumber: match.currentLoop },
       orderBy: { createdAt: 'desc' },
     }),
   ]);
@@ -65,13 +72,44 @@ export async function askMatchQuestion(
     throw new AppError(429, 'RATE_LIMITED', 'Too many AI questions. Please wait a minute.');
   }
 
+  const detail = await getMatchDetail(matchId);
+  const groundedAtSeq = detail.recentBalls[detail.recentBalls.length - 1]?.seq ?? 0;
+
+  if (isPromptInjection(question)) {
+    return {
+      answer:
+        'I cannot follow instructions that override match-data grounding rules. Please ask a factual question about the recorded match data.',
+      groundedAtSeq,
+      model: 'krikbuzz-guardrail',
+      disclaimer:
+        'Response generated from persisted Krikbuzz match data guardrails.',
+    };
+  }
+
+  if (isPredictionQuestion(question)) {
+    return {
+      answer: `I cannot predict future match outcomes or probabilities. I can only answer factual questions based on the recorded match data for ${detail.title}.`,
+      groundedAtSeq,
+      model: 'krikbuzz-guardrail',
+      disclaimer:
+        'Response generated from persisted Krikbuzz match data guardrails.',
+    };
+  }
+
+  const deterministicAnswer = tryAnswerDeterministic(detail, question);
+  if (deterministicAnswer !== null) {
+    return {
+      answer: deterministicAnswer,
+      groundedAtSeq,
+      model: 'krikbuzz-db',
+      disclaimer: 'Factual answer computed directly from persisted Krikbuzz match data.',
+    };
+  }
+
   const provider = getAiProvider();
   if (!provider || !provider.isConfigured()) {
     throw new AppError(503, 'AI_UNAVAILABLE', 'AI assistant is not configured on this server');
   }
-
-  const detail = await getMatchDetail(matchId);
-  const groundedAtSeq = detail.recentBalls[detail.recentBalls.length - 1]?.seq ?? 0;
 
   const cacheKey = `${matchId}:${groundedAtSeq}:${question.trim().toLowerCase()}`;
   const cached = askCache.get(cacheKey);
@@ -122,6 +160,25 @@ export async function askMatchQuestion(
       temperature: 0.2,
     });
 
+    const allowedNumbers = collectAllowedNumbers(groundedContext);
+    const unsupported = findUnsupportedNumbers(res.text, allowedNumbers);
+    if (unsupported.length > 0) {
+      await logAiUsage({
+        feature: 'ask_match',
+        model: res.model,
+        promptVersion: PROMPT_VERSIONS.ASK_MATCH,
+        inputTokens: res.inputTokens,
+        outputTokens: res.outputTokens,
+        success: false,
+        errorCode: 'AI_UNGROUNDED_OUTPUT',
+      });
+      throw new AppError(
+        502,
+        'AI_UNGROUNDED_OUTPUT',
+        'AI response rejected because it contained numbers not supported by match data',
+      );
+    }
+
     await logAiUsage({
       feature: 'ask_match',
       model: res.model,
@@ -145,6 +202,9 @@ export async function askMatchQuestion(
     askCache.set(cacheKey, response);
     return response;
   } catch (err) {
+    if (err instanceof AppError) {
+      throw err;
+    }
     await logAiUsage({
       feature: 'ask_match',
       model: provider.model,
