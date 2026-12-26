@@ -2,7 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import request from 'supertest';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, '../../../../.env') });
@@ -25,7 +25,11 @@ process.env.JWT_SECRET =
 const { createApp } = await import('../../src/app.js');
 const { prisma } = await import('../../src/lib/prisma.js');
 const { hashPassword } = await import('../../src/lib/password.js');
-const { recordDelivery } = await import('../../src/services/match.service.js');
+const { getBallsSince, getMatchDetail, recordDelivery } = await import(
+  '../../src/services/match.service.js'
+);
+const broadcastMod = await import('../../src/lib/broadcast.js');
+const aiServiceMod = await import('../../src/services/ai.service.js');
 const { DEMO_MATCH_ID, ensureDemoMatch, resetDemoMatch } = await import(
   '../../src/simulator/demoMatch.js'
 );
@@ -256,19 +260,50 @@ describe('Match Engine & Simulator integration (PostgreSQL)', () => {
     expect(matchAfter?.nextSeq).toBe(1);
   });
 
-  it('creates always-live demo match with id "demo" and resets it cleanly for looping', async () => {
+  it('runs two demo loops with rising seq, keeps previous loop balls, scopes detail, clears Ask cache, and broadcasts match_updated', async () => {
+    const broadcastSpy = vi.spyOn(broadcastMod, 'broadcastWsMessage');
+    const clearCacheSpy = vi.spyOn(aiServiceMod, 'clearAskCache');
+
     await ensureDemoMatch();
     const demo = await prisma.match.findUnique({ where: { id: DEMO_MATCH_ID } });
     expect(demo?.status).toBe('live');
+    expect(demo?.currentLoop).toBe(1);
     expect(demo?.simIntervalMs).toBe(3000);
 
-    await recordDelivery(DEMO_MATCH_ID, { runs: 6 });
-    expect(await prisma.ball.count({ where: { matchId: DEMO_MATCH_ID } })).toBe(1);
+    // Loop 1 deliveries
+    const b1 = await recordDelivery(DEMO_MATCH_ID, { runs: 6 });
+    const b2 = await recordDelivery(DEMO_MATCH_ID, { runs: 4 });
+    expect(b1.ball.seq).toBe(1);
+    expect(b2.ball.seq).toBe(2);
 
     await resetDemoMatch();
+
     const reset = await prisma.match.findUnique({ where: { id: DEMO_MATCH_ID } });
-    expect(reset?.nextSeq).toBe(1);
+    expect(reset?.currentLoop).toBe(2);
+    expect(reset?.nextSeq).toBe(3); // seq never resets
     expect(reset?.status).toBe('live');
-    expect(await prisma.ball.count({ where: { matchId: DEMO_MATCH_ID } })).toBe(0);
+
+    // Previous loop balls are preserved in Postgres
+    expect(await prisma.ball.count({ where: { matchId: DEMO_MATCH_ID } })).toBe(2);
+    expect(clearCacheSpy).toHaveBeenCalled();
+    expect(broadcastSpy).toHaveBeenCalledWith({
+      type: 'match_updated',
+      matchId: DEMO_MATCH_ID,
+      status: 'live',
+    });
+
+    // Current-loop detail/scorecard starts fresh
+    const detailAfterReset = await getMatchDetail(DEMO_MATCH_ID);
+    expect(detailAfterReset.recentBalls).toHaveLength(0);
+    expect(detailAfterReset.innings).toHaveLength(1);
+    expect(detailAfterReset.innings[0]?.runs).toBe(0);
+
+    // Loop 2 delivery continues with rising seq
+    const b3 = await recordDelivery(DEMO_MATCH_ID, { runs: 2 });
+    expect(b3.ball.seq).toBe(3);
+
+    // Reconnecting fan since=1 recovers end of Loop 1 AND Loop 2 in order
+    const replayed = await getBallsSince(DEMO_MATCH_ID, 1, 50);
+    expect(replayed.map((b) => b.seq)).toEqual([2, 3]);
   });
 });

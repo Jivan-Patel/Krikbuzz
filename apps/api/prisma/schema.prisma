@@ -99,6 +99,7 @@ model Match {
   venue          String?
   oversLimit     Int         @default(20) @map("overs_limit")
   maxWickets     Int         @default(10) @map("max_wickets")
+  currentLoop    Int         @default(1) @map("current_loop")
   currentInnings Int         @default(1) @map("current_innings")
   nextSeq        Int         @default(1) @map("next_seq")
   winner         String?
@@ -162,6 +163,7 @@ model MatchPlayer {
 model Innings {
   id             String   @id @default(cuid())
   matchId        String   @map("match_id")
+  loopNumber     Int      @default(1) @map("loop_number")
   inningsNumber  Int      @map("innings_number")
   battingTeam    String   @map("batting_team")
   bowlingTeam    String   @map("bowling_team")
@@ -184,7 +186,7 @@ model Innings {
   match Match  @relation(fields: [matchId], references: [id], onDelete: Cascade)
   balls Ball[]
 
-  @@unique([matchId, inningsNumber])
+  @@unique([matchId, loopNumber, inningsNumber])
   @@map("innings")
 }
 
@@ -192,6 +194,7 @@ model Ball {
   id              String      @id @default(cuid())
   matchId         String      @map("match_id")
   inningsId       String      @map("innings_id")
+  loopNumber      Int         @default(1) @map("loop_number")
   seq             Int
   over            Int
   ballInOver      Int         @map("ball_in_over")
@@ -217,6 +220,7 @@ model Ball {
   @@unique([matchId, seq])
   @@unique([matchId, externalEventId])
   @@index([matchId, inningsId])
+  @@index([matchId, loopNumber, seq])
   @@map("balls")
 }
 
@@ -235,6 +239,7 @@ model Prediction {
   id            String           @id @default(cuid())
   userId        String           @map("user_id")
   matchId       String           @map("match_id")
+  loopNumber    Int              @default(1) @map("loop_number")
   inningsNumber Int              @map("innings_number")
   over          Int
   bucket        PredictionBucket
@@ -248,8 +253,8 @@ model Prediction {
   user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
   match Match @relation(fields: [matchId], references: [id], onDelete: Cascade)
 
-  @@unique([userId, matchId, inningsNumber, over])
-  @@index([matchId, inningsNumber, over, status])
+  @@unique([userId, matchId, loopNumber, inningsNumber, over])
+  @@index([matchId, loopNumber, inningsNumber, over, status])
   @@index([userId, createdAt])
   @@map("predictions")
 }
@@ -338,6 +343,7 @@ model AiCommentary {
 model AiSummary {
   id            String        @id @default(cuid())
   matchId       String        @map("match_id")
+  loopNumber    Int           @default(1) @map("loop_number")
   summaryType   AiSummaryType @map("summary_type")
   inningsNumber Int?          @map("innings_number")
   summary       String
@@ -348,7 +354,7 @@ model AiSummary {
 
   match Match @relation(fields: [matchId], references: [id], onDelete: Cascade)
 
-  @@unique([matchId, summaryType, inningsNumber])
+  @@unique([matchId, loopNumber, summaryType, inningsNumber])
   @@map("ai_summaries")
 }
 

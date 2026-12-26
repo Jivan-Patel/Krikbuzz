@@ -1,5 +1,7 @@
 import { generateDefaultSquad } from '../engine/squads.js';
+import { broadcastWsMessage } from '../lib/broadcast.js';
 import { prisma } from '../lib/prisma.js';
+import { clearAskCache } from '../services/ai.service.js';
 
 export const DEMO_MATCH_ID = 'demo';
 
@@ -40,6 +42,7 @@ export async function ensureDemoMatch(): Promise<void> {
         venue: 'Krikbuzz Virtual Stadium',
         oversLimit: 5,
         maxWickets: 10,
+        currentLoop: 1,
         currentInnings: 1,
         nextSeq: 1,
         simStatus: 'running',
@@ -69,6 +72,7 @@ export async function ensureDemoMatch(): Promise<void> {
     await tx.innings.create({
       data: {
         matchId: DEMO_MATCH_ID,
+        loopNumber: 1,
         inningsNumber: 1,
         battingTeam: teamA,
         bowlingTeam: teamB,
@@ -88,26 +92,25 @@ export async function resetDemoMatch(): Promise<void> {
   const openingBowler = squadB.find((p) => p.canBowl)?.name ?? squadB[squadB.length - 1]!.name;
 
   await prisma.$transaction(async (tx) => {
-    await tx.ball.deleteMany({ where: { matchId: DEMO_MATCH_ID } });
-    await tx.prediction.deleteMany({ where: { matchId: DEMO_MATCH_ID } });
-    await tx.innings.deleteMany({ where: { matchId: DEMO_MATCH_ID } });
-    await tx.matchPlayer.deleteMany({ where: { matchId: DEMO_MATCH_ID } });
-    await tx.aiCommentary.deleteMany({ where: { matchId: DEMO_MATCH_ID } });
-    await tx.aiSummary.deleteMany({ where: { matchId: DEMO_MATCH_ID } });
+    await tx.$executeRaw`SELECT id FROM matches WHERE id = ${DEMO_MATCH_ID} FOR UPDATE`;
 
-    await tx.match.update({
+    // Keep previous loop innings, balls, predictions, and AI records intact;
+    // advance currentLoop while keeping nextSeq strictly monotonic.
+    const updated = await tx.match.update({
       where: { id: DEMO_MATCH_ID },
       data: {
         status: 'live',
+        currentLoop: { increment: 1 },
         currentInnings: 1,
-        nextSeq: 1,
         winner: null,
         resultText: null,
         simStatus: 'running',
         simIntervalMs: 3000,
       },
+      select: { currentLoop: true },
     });
 
+    await tx.matchPlayer.deleteMany({ where: { matchId: DEMO_MATCH_ID } });
     await tx.matchPlayer.createMany({
       data: [
         ...squadA.map((p) => ({
@@ -130,6 +133,7 @@ export async function resetDemoMatch(): Promise<void> {
     await tx.innings.create({
       data: {
         matchId: DEMO_MATCH_ID,
+        loopNumber: updated.currentLoop,
         inningsNumber: 1,
         battingTeam: teamA,
         bowlingTeam: teamB,
@@ -138,5 +142,12 @@ export async function resetDemoMatch(): Promise<void> {
         bowlerName: openingBowler,
       },
     });
+  });
+
+  clearAskCache();
+  await broadcastWsMessage({
+    type: 'match_updated',
+    matchId: DEMO_MATCH_ID,
+    status: 'live',
   });
 }

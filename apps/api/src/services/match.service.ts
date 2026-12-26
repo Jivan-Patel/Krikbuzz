@@ -178,19 +178,21 @@ export async function listMatches(filters?: {
     tossChoice: m.tossChoice,
     matchDate: m.matchDate ? m.matchDate.toISOString() : null,
     bbbAvailable: m.bbbAvailable,
-    innings: m.innings.map(
-      (inn): InningsSummaryDto => ({
-        inningsNumber: inn.inningsNumber,
-        battingTeam: inn.battingTeam,
-        bowlingTeam: inn.bowlingTeam,
-        runs: inn.runs,
-        wickets: inn.wickets,
-        overs: formatOvers(inn.legalBalls),
-        runRate: calculateRunRate(inn.runs, inn.legalBalls),
-        isCompleted: inn.isCompleted,
-        targetRuns: inn.targetRuns,
-      }),
-    ),
+    innings: m.innings
+      .filter((inn) => inn.loopNumber === m.currentLoop)
+      .map(
+        (inn): InningsSummaryDto => ({
+          inningsNumber: inn.inningsNumber,
+          battingTeam: inn.battingTeam,
+          bowlingTeam: inn.bowlingTeam,
+          runs: inn.runs,
+          wickets: inn.wickets,
+          overs: formatOvers(inn.legalBalls),
+          runRate: calculateRunRate(inn.runs, inn.legalBalls),
+          isCompleted: inn.isCompleted,
+          targetRuns: inn.targetRuns,
+        }),
+      ),
   }));
 }
 
@@ -200,7 +202,6 @@ export async function getMatchDetail(matchId: string): Promise<MatchDetailDto> {
     include: {
       innings: { orderBy: { inningsNumber: 'asc' } },
       players: { orderBy: { battingOrder: 'asc' } },
-      balls: { orderBy: { seq: 'desc' }, take: 30 },
     },
   });
 
@@ -208,7 +209,14 @@ export async function getMatchDetail(matchId: string): Promise<MatchDetailDto> {
     throw new AppError(404, 'MATCH_NOT_FOUND', 'Match not found');
   }
 
-  const inningsDtos: InningsDetailDto[] = match.innings.map((inn) => {
+  const currentLoopInnings = match.innings.filter((inn) => inn.loopNumber === match.currentLoop);
+  const recentBalls = await prisma.ball.findMany({
+    where: { matchId, loopNumber: match.currentLoop },
+    orderBy: { seq: 'desc' },
+    take: 30,
+  });
+
+  const inningsDtos: InningsDetailDto[] = currentLoopInnings.map((inn) => {
     const battingPlayers = match.players.filter((p) => p.team === inn.battingTeam);
     const bowlingPlayers = match.players.filter(
       (p) => p.team === inn.bowlingTeam && (p.bowlingBalls > 0 || p.name === inn.bowlerName),
@@ -293,7 +301,7 @@ export async function getMatchDetail(matchId: string): Promise<MatchDetailDto> {
     matchDate: match.matchDate ? match.matchDate.toISOString() : null,
     bbbAvailable: match.bbbAvailable,
     innings: inningsDtos,
-    recentBalls: match.balls.slice().reverse().map(mapBallToDto),
+    recentBalls: recentBalls.slice().reverse().map(mapBallToDto),
   };
 }
 
@@ -359,7 +367,9 @@ export async function recordDelivery(
       throw new AppError(409, 'MATCH_NOT_LIVE', 'Cannot record delivery when match is not live');
     }
 
-    const innings = match.innings.find((i) => i.inningsNumber === match.currentInnings);
+    const innings = match.innings.find(
+      (i) => i.loopNumber === match.currentLoop && i.inningsNumber === match.currentInnings,
+    );
     if (!innings || innings.isCompleted) {
       throw new AppError(409, 'INNINGS_COMPLETED', 'Current innings is already completed');
     }
@@ -409,6 +419,7 @@ export async function recordDelivery(
       data: {
         matchId: match.id,
         inningsId: innings.id,
+        loopNumber: match.currentLoop,
         seq: match.nextSeq,
         over: outcome.over,
         ballInOver: outcome.ballInOver,
@@ -511,6 +522,7 @@ export async function recordDelivery(
       await tx.innings.create({
         data: {
           matchId: match.id,
+          loopNumber: match.currentLoop,
           inningsNumber: 2,
           battingTeam: secondBattingTeam,
           bowlingTeam: secondBowlingTeam,
@@ -530,11 +542,11 @@ export async function recordDelivery(
           outcome.inningsCompleted && innings.inningsNumber === 1 ? 2 : match.currentInnings,
         ...(outcome.matchCompleted
           ? {
-              status: 'completed',
-              simStatus: 'completed',
-              winner: outcome.winner,
-              resultText: outcome.resultText,
-            }
+            status: 'completed',
+            simStatus: 'completed',
+            winner: outcome.winner,
+            resultText: outcome.resultText,
+          }
           : {}),
       },
     });
@@ -550,6 +562,7 @@ export async function recordDelivery(
         where: {
           matchId: match.id,
           inningsId: innings.id,
+          loopNumber: match.currentLoop,
           over: outcome.over,
         },
         _sum: { totalRuns: true },
@@ -559,6 +572,7 @@ export async function recordDelivery(
       const pendingPredictions = await tx.prediction.findMany({
         where: {
           matchId: match.id,
+          loopNumber: match.currentLoop,
           inningsNumber: innings.inningsNumber,
           over: outcome.over,
           status: 'pending',
@@ -629,6 +643,7 @@ export async function recordDelivery(
       await tx.prediction.updateMany({
         where: {
           matchId: match.id,
+          loopNumber: match.currentLoop,
           inningsNumber: innings.inningsNumber,
           status: 'pending',
         },
@@ -814,7 +829,13 @@ export async function ingestExternalMatch(input: ExternalIngestInput): Promise<{
 
       for (const snap of input.inningsSnapshots) {
         const prevInn = await tx.innings.findUnique({
-          where: { matchId_inningsNumber: { matchId, inningsNumber: snap.inningsNumber } },
+          where: {
+            matchId_loopNumber_inningsNumber: {
+              matchId,
+              loopNumber: 1,
+              inningsNumber: snap.inningsNumber,
+            },
+          },
         });
 
         if (
@@ -839,9 +860,16 @@ export async function ingestExternalMatch(input: ExternalIngestInput): Promise<{
         }
 
         await tx.innings.upsert({
-          where: { matchId_inningsNumber: { matchId, inningsNumber: snap.inningsNumber } },
+          where: {
+            matchId_loopNumber_inningsNumber: {
+              matchId,
+              loopNumber: 1,
+              inningsNumber: snap.inningsNumber,
+            },
+          },
           create: {
             matchId,
+            loopNumber: 1,
             inningsNumber: snap.inningsNumber,
             battingTeam: snap.battingTeam,
             bowlingTeam: snap.bowlingTeam,

@@ -5,9 +5,14 @@ import { getMatchDetail, recordDelivery } from '../services/match.service.js';
 import { generateSimulatedDelivery } from './deliveryGenerator.js';
 import { DEMO_MATCH_ID, resetDemoMatch } from './demoMatch.js';
 
+const MAX_BACKOFF_MS = 30_000;
+const DEMO_RESET_DELAY_MS = 5_000;
+
 class SimulatorManager {
   private readonly timers = new Map<string, NodeJS.Timeout>();
   private readonly resetTimers = new Map<string, NodeJS.Timeout>();
+  private readonly runningIntervals = new Map<string, number>();
+  private readonly consecutiveErrors = new Map<string, number>();
   private readonly locks = new Map<string, Promise<unknown>>();
 
   private runSerialized<T>(matchId: string, fn: () => Promise<T>): Promise<T> {
@@ -32,24 +37,95 @@ class SimulatorManager {
   private clearTimer(matchId: string): void {
     const timer = this.timers.get(matchId);
     if (timer) {
-      clearInterval(timer);
+      clearTimeout(timer);
       this.timers.delete(matchId);
     }
   }
 
-  private startTimer(matchId: string, intervalMs: number): void {
+  private clearResetTimer(matchId: string): void {
+    const timer = this.resetTimers.get(matchId);
+    if (timer) {
+      clearTimeout(timer);
+      this.resetTimers.delete(matchId);
+    }
+  }
+
+  private stopLoop(matchId: string): void {
+    this.runningIntervals.delete(matchId);
+    this.consecutiveErrors.delete(matchId);
     this.clearTimer(matchId);
-    const timer = setInterval(() => {
-      void this.tick(matchId).catch((err) => {
-        console.error(`Simulator tick error for match ${matchId}:`, err);
-        this.clearTimer(matchId);
-      });
-    }, intervalMs);
+  }
+
+  private scheduleNextTick(matchId: string, delayMs: number): void {
+    this.clearTimer(matchId);
+    if (!this.runningIntervals.has(matchId)) return;
+
+    const timer = setTimeout(() => {
+      this.timers.delete(matchId);
+      void this.runTickLoop(matchId);
+    }, delayMs);
     this.timers.set(matchId, timer);
   }
 
-  private async tick(matchId: string): Promise<SimulateResponse['lastBall'] | undefined> {
-    return this.runSerialized(matchId, () => this.tickInternal(matchId));
+  private startTimer(matchId: string, intervalMs: number): void {
+    this.runningIntervals.set(matchId, intervalMs);
+    this.consecutiveErrors.delete(matchId);
+    this.scheduleNextTick(matchId, intervalMs);
+  }
+
+  private scheduleDemoReset(
+    matchId: string,
+    intervalMs: number,
+    attempt = 0,
+    baseDelayMs = DEMO_RESET_DELAY_MS,
+  ): void {
+    this.clearResetTimer(matchId);
+    const delayMs =
+      attempt === 0
+        ? baseDelayMs
+        : Math.min(baseDelayMs * Math.pow(2, attempt - 1), MAX_BACKOFF_MS);
+
+    const resetTimer = setTimeout(() => {
+      this.resetTimers.delete(matchId);
+      void this.runSerialized(matchId, async () => {
+        try {
+          await resetDemoMatch();
+          this.startTimer(matchId, intervalMs);
+        } catch (err) {
+          console.error(
+            `Simulator delayed reset error for match ${matchId} (attempt ${attempt + 1}):`,
+            err,
+          );
+          this.scheduleDemoReset(matchId, intervalMs, attempt + 1, baseDelayMs);
+        }
+      });
+    }, delayMs);
+    this.resetTimers.set(matchId, resetTimer);
+  }
+
+  private async runTickLoop(matchId: string): Promise<void> {
+    await this.runSerialized(matchId, async () => {
+      if (!this.runningIntervals.has(matchId)) return;
+
+      try {
+        await this.tickInternal(matchId);
+        this.consecutiveErrors.delete(matchId);
+        const currentInterval = this.runningIntervals.get(matchId);
+        if (currentInterval !== undefined) {
+          this.scheduleNextTick(matchId, currentInterval);
+        }
+      } catch (err) {
+        const errorCount = (this.consecutiveErrors.get(matchId) ?? 0) + 1;
+        this.consecutiveErrors.set(matchId, errorCount);
+        console.error(`Simulator tick error for match ${matchId} (attempt ${errorCount}):`, err);
+
+        const baseInterval = this.runningIntervals.get(matchId);
+        if (baseInterval !== undefined) {
+          const backoffMs = Math.min(baseInterval * Math.pow(2, errorCount - 1), MAX_BACKOFF_MS);
+          this.scheduleNextTick(matchId, backoffMs);
+        }
+      }
+    });
   }
 
   private async tickInternal(matchId: string): Promise<SimulateResponse['lastBall'] | undefined> {
@@ -59,13 +135,15 @@ class SimulatorManager {
     });
 
     if (!match || match.status !== 'live' || match.simStatus === 'completed') {
-      this.clearTimer(matchId);
+      this.stopLoop(matchId);
       return undefined;
     }
 
-    const activeInnings = match.innings.find((i) => i.inningsNumber === match.currentInnings);
+    const activeInnings = match.innings.find(
+      (i) => i.loopNumber === match.currentLoop && i.inningsNumber === match.currentInnings,
+    );
     if (!activeInnings || activeInnings.isCompleted || !activeInnings.strikerName || !activeInnings.bowlerName) {
-      this.clearTimer(matchId);
+      this.stopLoop(matchId);
       return undefined;
     }
 
@@ -76,18 +154,9 @@ class SimulatorManager {
     const { ball, match: updatedMatch } = await recordDelivery(matchId, delivery);
 
     if (updatedMatch.status === 'completed') {
-      this.clearTimer(matchId);
+      this.stopLoop(matchId);
       if (matchId === DEMO_MATCH_ID) {
-        const existingReset = this.resetTimers.get(matchId);
-        if (existingReset) clearTimeout(existingReset);
-        const resetTimer = setTimeout(() => {
-          this.resetTimers.delete(matchId);
-          void this.runSerialized(matchId, async () => {
-            await resetDemoMatch();
-            this.startTimer(matchId, updatedMatch.simIntervalMs || 3000);
-          });
-        }, 5000);
-        this.resetTimers.set(matchId, resetTimer);
+        this.scheduleDemoReset(matchId, updatedMatch.simIntervalMs || 3000);
       }
     }
 
@@ -122,6 +191,7 @@ class SimulatorManager {
       switch (input.action) {
         case 'start':
         case 'resume': {
+          this.clearResetTimer(matchId);
           await prisma.match.update({
             where: { id: matchId },
             data: {
@@ -136,7 +206,8 @@ class SimulatorManager {
         }
 
         case 'pause': {
-          this.clearTimer(matchId);
+          this.stopLoop(matchId);
+          this.clearResetTimer(matchId);
           await prisma.match.update({
             where: { id: matchId },
             data: { simStatus: 'paused' },
@@ -146,7 +217,8 @@ class SimulatorManager {
         }
 
         case 'stop': {
-          this.clearTimer(matchId);
+          this.stopLoop(matchId);
+          this.clearResetTimer(matchId);
           await prisma.match.update({
             where: { id: matchId },
             data: {
@@ -165,7 +237,7 @@ class SimulatorManager {
             where: { id: matchId },
             data: { simIntervalMs: input.intervalMs },
           });
-          if (this.timers.has(matchId) || match.simStatus === 'running') {
+          if (this.timers.has(matchId) || this.runningIntervals.has(matchId) || match.simStatus === 'running') {
             this.startTimer(matchId, input.intervalMs);
           }
           const detail = await getMatchDetail(matchId);
@@ -191,6 +263,8 @@ class SimulatorManager {
     for (const matchId of this.timers.keys()) {
       this.clearTimer(matchId);
     }
+    this.runningIntervals.clear();
+    this.consecutiveErrors.clear();
     for (const timer of this.resetTimers.values()) {
       clearTimeout(timer);
     }
