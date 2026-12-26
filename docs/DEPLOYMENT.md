@@ -1,8 +1,9 @@
 # Production Deployment Guide (Krikbuzz Live)
 
 ## Recommended ₹0 / Low-Cost Topology
-- **Frontend (`apps/web`):** Deploy static build (`apps/web/dist`) to **Cloudflare Pages** (`₹0`, HTTPS + global CDN).
-- **Backend (`api`, `realtime`, `worker`) + PostgreSQL + Redis:** Single **Oracle Cloud Always Free ARM VM** (`₹0`) or a `€4–6/mo` VPS running Docker Compose + Caddy reverse proxy.
+- **Frontend (`apps/web`):** Deploy static build (`apps/web/dist`) to **Vercel** or **Cloudflare Pages** (`₹0`, HTTPS + global CDN).
+- **API (`api`) & Realtime (`realtime`):** Deploy as Node.js services on **Render**, **Railway**, or **Fly.io** (set `REDIS_URL` for multi-instance WebSocket Pub/Sub).
+- **PostgreSQL & Redis:** **Neon** / **Supabase** (PostgreSQL) + **Upstash** (`REDIS_URL`).
 
 ## Pre-Deploy Checklist
 1. Set `NODE_ENV=production`.
