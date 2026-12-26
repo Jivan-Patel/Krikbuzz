@@ -39,7 +39,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
-  chatRateLimiter.reset();
+  await chatRateLimiter.resetDistributed();
   duplicateMessageGuard.reset();
   await prisma.chatModeration.deleteMany({});
   await prisma.chatMessage.deleteMany({});
@@ -120,7 +120,7 @@ describe('Live Fan Chat integration (PostgreSQL)', () => {
         .send({ text: badText });
       expect(abusive.status).toBe(422);
       expect(abusive.body.error.code).toBe('MODERATION_BLOCKED');
-      chatRateLimiter.reset();
+      await chatRateLimiter.resetDistributed();
       duplicateMessageGuard.reset();
     }
 
@@ -131,7 +131,7 @@ describe('Live Fan Chat integration (PostgreSQL)', () => {
       .send({ text: 'what a scam of a review' });
     expect(innocent.status).toBe(201);
 
-    chatRateLimiter.reset();
+    await chatRateLimiter.resetDistributed();
     duplicateMessageGuard.reset();
 
     // 5 distinct messages succeed
@@ -151,7 +151,7 @@ describe('Live Fan Chat integration (PostgreSQL)', () => {
     expect(sixth.status).toBe(429);
 
     // Reset rate limiter and test duplicate guard
-    chatRateLimiter.reset();
+    await chatRateLimiter.resetDistributed();
     const dup = await request(app)
       .post(`/api/matches/${matchId}/chat`)
       .set('Authorization', `Bearer ${fanToken}`)

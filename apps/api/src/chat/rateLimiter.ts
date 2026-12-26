@@ -44,6 +44,20 @@ export class ChatRateLimiter {
   reset(): void {
     this.timestamps.clear();
   }
+
+  async resetDistributed(): Promise<void> {
+    this.reset();
+    const redis = getRedisClient();
+    if (!redis) return;
+    try {
+      const keys = await redis.keys(`${this.keyPrefix}:*`);
+      if (keys.length > 0) {
+        await redis.del(...keys);
+      }
+    } catch {
+      // Ignore Redis cleanup failure in tests
+    }
+  }
 }
 
 export class DuplicateMessageGuard {

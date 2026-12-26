@@ -19,7 +19,8 @@ import {
   type DeliveryInput,
 } from '../engine/scoring.js';
 import { generateDefaultSquad } from '../engine/squads.js';
-import { fromPrismaBucket, getBucketForRuns, scorePrediction } from '../engine/predictions.js';
+import { getBucketForRuns } from '../engine/predictions.js';
+import { scoreCompletedOver, voidCompletedInningsPredictions } from './prediction.service.js';
 import { enqueueBallCommentary, enqueueSummary } from '../ai/aiWorker.js';
 import { broadcastBallEvent, broadcastWsMessage } from '../lib/broadcast.js';
 import { prisma } from '../lib/prisma.js';
@@ -551,110 +552,15 @@ export async function recordDelivery(
       },
     });
 
-    let evaluatedOver: {
-      inningsNumber: number;
-      over: number;
-      actualRuns: number;
-    } | null = null;
-
-    if (outcome.overCompleted) {
-      const overAgg = await tx.ball.aggregate({
-        where: {
-          matchId: match.id,
-          inningsId: innings.id,
-          loopNumber: match.currentLoop,
-          over: outcome.over,
-        },
-        _sum: { totalRuns: true },
-      });
-      const actualRuns = overAgg._sum.totalRuns ?? 0;
-
-      const pendingPredictions = await tx.prediction.findMany({
-        where: {
-          matchId: match.id,
-          loopNumber: match.currentLoop,
-          inningsNumber: innings.inningsNumber,
-          over: outcome.over,
-          status: 'pending',
-        },
-      });
-
-      const now = new Date();
-      for (const pred of pendingPredictions) {
-        const score = scorePrediction(fromPrismaBucket(pred.bucket), actualRuns);
-        await tx.prediction.update({
-          where: { id: pred.id },
-          data: {
-            status: 'evaluated',
-            actualRuns,
-            pointsAwarded: score.pointsAwarded,
-            isExact: score.isExact,
-            evaluatedAt: now,
-          },
-        });
-
-        await tx.matchLeaderboardEntry.upsert({
-          where: {
-            matchId_userId: { matchId: match.id, userId: pred.userId },
-          },
-          create: {
-            matchId: match.id,
-            userId: pred.userId,
-            totalPoints: score.pointsAwarded,
-            totalPredictions: 1,
-            exactCount: score.isExact ? 1 : 0,
-            adjacentCount: score.isAdjacent ? 1 : 0,
-          },
-          update: {
-            totalPoints: { increment: score.pointsAwarded },
-            totalPredictions: { increment: 1 },
-            exactCount: { increment: score.isExact ? 1 : 0 },
-            adjacentCount: { increment: score.isAdjacent ? 1 : 0 },
-          },
-        });
-
-        await tx.globalLeaderboardEntry.upsert({
-          where: { userId: pred.userId },
-          create: {
-            userId: pred.userId,
-            totalPoints: score.pointsAwarded,
-            totalPredictions: 1,
-            exactCount: score.isExact ? 1 : 0,
-            adjacentCount: score.isAdjacent ? 1 : 0,
-          },
-          update: {
-            totalPoints: { increment: score.pointsAwarded },
-            totalPredictions: { increment: 1 },
-            exactCount: { increment: score.isExact ? 1 : 0 },
-            adjacentCount: { increment: score.isAdjacent ? 1 : 0 },
-          },
-        });
-      }
-
-      evaluatedOver = {
-        inningsNumber: innings.inningsNumber,
-        over: outcome.over,
-        actualRuns,
-      };
-    }
-
-    // Void any remaining pending predictions for incomplete/unplayed overs if innings ended early
-    if (outcome.inningsCompleted) {
-      await tx.prediction.updateMany({
-        where: {
-          matchId: match.id,
-          loopNumber: match.currentLoop,
-          inningsNumber: innings.inningsNumber,
-          status: 'pending',
-        },
-        data: {
-          status: 'void',
-          evaluatedAt: new Date(),
-        },
-      });
-    }
-
-    return { ball, deduplicated: false, evaluatedOver };
+    return {
+      ball,
+      deduplicated: false as const,
+      loopNumber: match.currentLoop,
+      inningsNumber: innings.inningsNumber,
+      over: outcome.over,
+      overCompleted: outcome.overCompleted,
+      inningsCompleted: outcome.inningsCompleted,
+    };
   });
 
   const updatedMatch = await getMatchDetail(matchId);
@@ -663,21 +569,34 @@ export async function recordDelivery(
     // Persist-first guarantee: broadcast & enqueue AI only after transaction commits
     void broadcastBallEvent(ballDto, updatedMatch);
     enqueueBallCommentary(matchId, ballDto.seq);
-    if (txResult.evaluatedOver) {
+    if (txResult.overCompleted) {
+      const scored = await scoreCompletedOver(
+        matchId,
+        txResult.loopNumber,
+        txResult.inningsNumber,
+        txResult.over,
+      );
       void broadcastWsMessage({
         type: 'over_completed',
         matchId,
-        inningsNumber: txResult.evaluatedOver.inningsNumber,
-        over: txResult.evaluatedOver.over,
-        actualRuns: txResult.evaluatedOver.actualRuns,
-        actualBucket: getBucketForRuns(txResult.evaluatedOver.actualRuns),
+        inningsNumber: txResult.inningsNumber,
+        over: txResult.over,
+        actualRuns: scored.actualRuns,
+        actualBucket: getBucketForRuns(scored.actualRuns),
       });
       void broadcastWsMessage({
         type: 'leaderboard_updated',
         matchId,
-        inningsNumber: txResult.evaluatedOver.inningsNumber,
-        over: txResult.evaluatedOver.over,
+        inningsNumber: txResult.inningsNumber,
+        over: txResult.over,
       });
+    }
+    if (txResult.inningsCompleted) {
+      await voidCompletedInningsPredictions(
+        matchId,
+        txResult.loopNumber,
+        txResult.inningsNumber,
+      );
     }
     const currentInn = updatedMatch.innings.find((i) => i.id === ballDto.inningsId);
     if (updatedMatch.status === 'completed') {
