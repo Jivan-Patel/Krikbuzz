@@ -41,8 +41,7 @@ describe('prediction scoring & lock window', () => {
     });
   });
 
-  it('enforces server-authoritative over lock rules', () => {
-    // Before first ball (legalBalls = 0), over 0 is open
+  it('enforces server-authoritative next-unstarted-over and wide/no-ball lock rules', () => {
     expect(
       isPredictionWindowOpen({
         matchStatus: 'live',
@@ -52,19 +51,34 @@ describe('prediction scoring & lock window', () => {
         legalBalls: 0,
         oversLimit: 20,
         isInningsCompleted: false,
+        currentOverHasDeliveries: false,
       }).open,
     ).toBe(true);
 
-    // Once over 0 has started (legalBalls = 1), over 0 is locked, over 1 is open
+    expect(
+      isPredictionWindowOpen({
+        matchStatus: 'live',
+        currentInnings: 1,
+        requestedInnings: 1,
+        requestedOver: 1,
+        legalBalls: 0,
+        oversLimit: 20,
+        isInningsCompleted: false,
+        currentOverHasDeliveries: false,
+      }).open,
+    ).toBe(false);
+
+    // Wide or no-ball on ball 1 (legalBalls = 0, currentOverHasDeliveries = true): over 0 locks, over 1 opens
     expect(
       isPredictionWindowOpen({
         matchStatus: 'live',
         currentInnings: 1,
         requestedInnings: 1,
         requestedOver: 0,
-        legalBalls: 1,
+        legalBalls: 0,
         oversLimit: 20,
         isInningsCompleted: false,
+        currentOverHasDeliveries: true,
       }).open,
     ).toBe(false);
 
@@ -74,10 +88,65 @@ describe('prediction scoring & lock window', () => {
         currentInnings: 1,
         requestedInnings: 1,
         requestedOver: 1,
-        legalBalls: 1,
+        legalBalls: 0,
         oversLimit: 20,
         isInningsCompleted: false,
+        currentOverHasDeliveries: true,
       }).open,
     ).toBe(true);
+
+    // Between overs (legalBalls = 6, currentOverHasDeliveries = false): over 1 remains open
+    expect(
+      isPredictionWindowOpen({
+        matchStatus: 'live',
+        currentInnings: 1,
+        requestedInnings: 1,
+        requestedOver: 1,
+        legalBalls: 6,
+        oversLimit: 20,
+        isInningsCompleted: false,
+        currentOverHasDeliveries: false,
+      }).open,
+    ).toBe(true);
+
+    // Once over 1 starts (legalBalls = 7), over 1 is locked, only over 2 is open
+    expect(
+      isPredictionWindowOpen({
+        matchStatus: 'live',
+        currentInnings: 1,
+        requestedInnings: 1,
+        requestedOver: 1,
+        legalBalls: 7,
+        oversLimit: 20,
+        isInningsCompleted: false,
+        currentOverHasDeliveries: true,
+      }).open,
+    ).toBe(false);
+
+    expect(
+      isPredictionWindowOpen({
+        matchStatus: 'live',
+        currentInnings: 1,
+        requestedInnings: 1,
+        requestedOver: 2,
+        legalBalls: 7,
+        oversLimit: 20,
+        isInningsCompleted: false,
+        currentOverHasDeliveries: true,
+      }).open,
+    ).toBe(true);
+
+    expect(
+      isPredictionWindowOpen({
+        matchStatus: 'live',
+        currentInnings: 1,
+        requestedInnings: 1,
+        requestedOver: 3,
+        legalBalls: 7,
+        oversLimit: 20,
+        isInningsCompleted: false,
+        currentOverHasDeliveries: true,
+      }).open,
+    ).toBe(false);
   });
 });

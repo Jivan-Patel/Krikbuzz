@@ -58,6 +58,15 @@ export function scorePrediction(
   return { actualBucket, pointsAwarded: 0, isExact: false, isAdjacent: false };
 }
 
+export function getNextUnstartedOver(
+  legalBalls: number,
+  currentOverHasDeliveries: boolean,
+): number {
+  const currentOver = Math.floor(legalBalls / 6);
+  const currentOverStarted = legalBalls % 6 !== 0 || currentOverHasDeliveries;
+  return currentOverStarted ? currentOver + 1 : currentOver;
+}
+
 export function isPredictionWindowOpen(params: {
   matchStatus: string;
   currentInnings: number;
@@ -66,6 +75,7 @@ export function isPredictionWindowOpen(params: {
   legalBalls: number;
   oversLimit: number;
   isInningsCompleted: boolean;
+  currentOverHasDeliveries?: boolean;
 }): { open: boolean; reason?: string } {
   if (params.matchStatus !== 'live') {
     return { open: false, reason: 'Predictions are only allowed for live matches' };
@@ -80,15 +90,20 @@ export function isPredictionWindowOpen(params: {
     return { open: false, reason: 'Requested over is outside match overs limit' };
   }
 
-  const currentOver = Math.floor(params.legalBalls / 6);
-  // If no balls have been bowled yet in the innings (legalBalls === 0), over 0 is still open.
-  // Once any legal ball is bowled in currentOver, predictions for over <= currentOver are locked.
-  if (params.legalBalls === 0) {
-    return { open: true };
+  const nextUnstartedOver = getNextUnstartedOver(
+    params.legalBalls,
+    Boolean(params.currentOverHasDeliveries),
+  );
+
+  if (nextUnstartedOver >= params.oversLimit) {
+    return { open: false, reason: 'No upcoming unstarted overs remaining' };
   }
 
-  if (params.requestedOver <= currentOver) {
+  if (params.requestedOver < nextUnstartedOver) {
     return { open: false, reason: 'Prediction window for this over is locked' };
+  }
+  if (params.requestedOver > nextUnstartedOver) {
+    return { open: false, reason: 'Predictions are only accepted for the next unstarted over' };
   }
 
   return { open: true };

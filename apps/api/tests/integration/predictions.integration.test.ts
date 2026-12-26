@@ -26,6 +26,9 @@ const { createApp } = await import('../../src/app.js');
 const { prisma } = await import('../../src/lib/prisma.js');
 const { hashPassword } = await import('../../src/lib/password.js');
 const { recordDelivery } = await import('../../src/services/match.service.js');
+const { recoverPendingCompletedOvers, scoreCompletedOver } = await import(
+  '../../src/services/prediction.service.js'
+);
 
 const app = createApp();
 
@@ -230,7 +233,7 @@ describe('Predictions & Leaderboards integration (PostgreSQL)', () => {
     await request(app)
       .post(`/api/matches/${matchId}/predictions`)
       .set('Authorization', `Bearer ${fan1Token}`)
-      .send({ innings: 1, over: 1, bucket: '6-10' });
+      .send({ innings: 1, over: 0, bucket: '6-10' });
 
     // 1st ball takes the only wicket -> innings 1 ends mid-over 0
     await recordDelivery(matchId, { isWicket: true, wicketType: 'bowled' });
@@ -241,4 +244,126 @@ describe('Predictions & Leaderboards integration (PostgreSQL)', () => {
     expect(myPreds.body.predictions[0].status).toBe('void');
     expect(myPreds.body.predictions[0].pointsAwarded).toBe(0);
   });
+
+  it('locks over on wide/no-ball, keeps next over open between overs, and prevents first-ball race', async () => {
+    const created = await request(app)
+      .post('/api/matches')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ teamA: 'India', teamB: 'England', oversLimit: 5 });
+    const matchId = created.body.match.id;
+
+    await request(app)
+      .post(`/api/matches/${matchId}/simulate`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ action: 'start', intervalMs: 30000 });
+    await request(app)
+      .post(`/api/matches/${matchId}/simulate`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ action: 'pause' });
+
+    // Over 2 is rejected before Over 0 starts
+    const futureRes = await request(app)
+      .post(`/api/matches/${matchId}/predictions`)
+      .set('Authorization', `Bearer ${fan1Token}`)
+      .send({ innings: 1, over: 2, bucket: '6-10' });
+    expect(futureRes.status).toBe(409);
+
+    // Wide on first delivery of Over 0 immediately locks Over 0 (legalBalls is still 0)
+    await recordDelivery(matchId, { extraType: 'wide', runs: 0 });
+    const lockedByWide = await request(app)
+      .post(`/api/matches/${matchId}/predictions`)
+      .set('Authorization', `Bearer ${fan1Token}`)
+      .send({ innings: 1, over: 0, bucket: '0-5' });
+    expect(lockedByWide.status).toBe(409);
+
+    // Complete Over 0 (6 legal balls) -> between overs (1.0), Over 1 is open
+    for (let i = 0; i < 6; i++) {
+      await recordDelivery(matchId, { runs: 1 });
+    }
+
+    // Race between submitting prediction for Over 1 and recording the first ball of Over 1
+    const [predRes, ballRes] = await Promise.all([
+      request(app)
+        .post(`/api/matches/${matchId}/predictions`)
+        .set('Authorization', `Bearer ${fan2Token}`)
+        .send({ innings: 1, over: 1, bucket: '6-10' }),
+      recordDelivery(matchId, { extraType: 'no_ball', runs: 1 }),
+    ]);
+
+    expect(ballRes.ball.over).toBe(1);
+    if (predRes.status === 201) {
+      expect(predRes.body.prediction.over).toBe(1);
+    } else {
+      expect(predRes.status).toBe(409);
+      expect(predRes.body.error.code).toBe('PREDICTION_LOCKED');
+    }
+  });
+
+  it('scores 10,000 predictions atomically via bulk SQL without delaying balls and is safe to rerun', async () => {
+    const created = await request(app)
+      .post('/api/matches')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ teamA: 'Scale A', teamB: 'Scale B', oversLimit: 5 });
+    const matchId = created.body.match.id;
+
+    await request(app)
+      .post(`/api/matches/${matchId}/simulate`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ action: 'start', intervalMs: 30000 });
+    await request(app)
+      .post(`/api/matches/${matchId}/simulate`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ action: 'pause' });
+
+    const totalUsers = 10_000;
+    const users = Array.from({ length: totalUsers }, (_, i) => ({
+      id: `bulk-u-${i}`,
+      name: `Bulk Fan ${i}`,
+      email: `bulk-${i}@krikbuzz.test`,
+      passwordHash: 'not-used',
+    }));
+    await prisma.user.createMany({ data: users });
+
+    const predictions = users.map((u, i) => ({
+      userId: u.id,
+      matchId,
+      loopNumber: 1,
+      inningsNumber: 1,
+      over: 0,
+      bucket: i % 2 === 0 ? ('SIX_TO_TEN' as const) : ('ZERO_TO_FIVE' as const),
+    }));
+    await prisma.prediction.createMany({ data: predictions });
+
+    for (let i = 0; i < 5; i++) {
+      await recordDelivery(matchId, { runs: 1 });
+    }
+    const t0 = performance.now();
+    await recordDelivery(matchId, { runs: 3 });
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(15000);
+
+    const evaluatedCount = await prisma.prediction.count({
+      where: { matchId, status: 'evaluated' },
+    });
+    expect(evaluatedCount).toBe(totalUsers);
+
+    const exactSample = await prisma.matchLeaderboardEntry.findUnique({
+      where: { matchId_userId: { matchId, userId: 'bulk-u-0' } },
+    });
+    const adjSample = await prisma.globalLeaderboardEntry.findUnique({
+      where: { userId: 'bulk-u-1' },
+    });
+    expect(exactSample?.totalPoints).toBe(10);
+    expect(adjSample?.totalPoints).toBe(3);
+
+    const rerun = await scoreCompletedOver(matchId, 1, 1, 0);
+    expect(rerun.scoredCount).toBe(0);
+    const startup = await recoverPendingCompletedOvers();
+    expect(startup.oversScored).toBe(0);
+
+    const exactAfterRerun = await prisma.matchLeaderboardEntry.findUnique({
+      where: { matchId_userId: { matchId, userId: 'bulk-u-0' } },
+    });
+    expect(exactAfterRerun?.totalPoints).toBe(10);
+  }, 30_000);
 });

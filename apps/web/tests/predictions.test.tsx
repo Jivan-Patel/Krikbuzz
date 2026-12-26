@@ -180,4 +180,108 @@ describe('Phase 5 frontend predictions & leaderboards', () => {
       expect(screen.getByText('67%')).toBeInTheDocument();
     });
   });
+
+  it('shows the matching next unstarted over between overs and after a wide on ball 1', async () => {
+    const { PredictionPanel } = await import('../src/components/PredictionPanel');
+    const baseMatch = {
+      id: 'm1',
+      title: 'India vs Australia',
+      teamA: 'India',
+      teamB: 'Australia',
+      status: 'live' as const,
+      source: 'SIMULATOR' as const,
+      tournament: null,
+      venue: null,
+      oversLimit: 5,
+      maxWickets: 10,
+      currentInnings: 1,
+      winner: null,
+      resultText: null,
+      simStatus: 'running' as const,
+      simIntervalMs: 3000,
+      syncEnabled: false,
+      lastSyncedAt: null,
+      syncError: null,
+      statusNote: null,
+      tossWinner: null,
+      tossChoice: null,
+      matchDate: null,
+      bbbAvailable: true,
+      innings: [
+        {
+          id: 'inn1',
+          inningsNumber: 1,
+          battingTeam: 'India',
+          bowlingTeam: 'Australia',
+          runs: 6,
+          wickets: 0,
+          overs: '1.0',
+          runRate: 6,
+          isCompleted: false,
+          targetRuns: null,
+          extrasTotal: 0,
+          wides: 0,
+          noBalls: 0,
+          byes: 0,
+          legByes: 0,
+          strikerName: 'A',
+          nonStrikerName: 'B',
+          bowlerName: 'C',
+          battingCard: [],
+          bowlingCard: [],
+        },
+      ],
+      recentBalls: [],
+    };
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <PredictionPanel match={baseMatch} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    // Between overs (1.0, no deliveries in over 1): Over 2 (index 1) is open
+    expect(screen.getByText(/Inn 1, Over 2/)).toBeInTheDocument();
+
+    // Wide bowled in over 1 (overs still 1.0): immediately advances to Over 3 (index 2)
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <PredictionPanel
+            match={{
+              ...baseMatch,
+              recentBalls: [
+                {
+                  id: 'b-wide',
+                  matchId: 'm1',
+                  inningsId: 'inn1',
+                  seq: 7,
+                  over: 1,
+                  ballInOver: 1,
+                  batter: 'A',
+                  nonStriker: 'B',
+                  bowler: 'C',
+                  runs: 0,
+                  extraRuns: 1,
+                  totalRuns: 1,
+                  extraType: 'wide',
+                  isWicket: false,
+                  wicketType: null,
+                  dismissedPlayer: null,
+                  isLegal: false,
+                  commentary: 'Wide',
+                  createdAt: new Date().toISOString(),
+                },
+              ],
+            }}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByText(/Inn 1, Over 3/)).toBeInTheDocument();
+  });
 });

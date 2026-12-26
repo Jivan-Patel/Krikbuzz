@@ -5,6 +5,7 @@ import { env } from './config/env.js';
 import { logger } from './lib/logger.js';
 import { prisma } from './lib/prisma.js';
 import { closeRedis } from './lib/redis.js';
+import { recoverPendingCompletedOvers } from './services/prediction.service.js';
 import { DEMO_MATCH_ID, ensureDemoMatch } from './simulator/demoMatch.js';
 import { simulatorManager } from './simulator/simulatorManager.js';
 
@@ -17,7 +18,14 @@ const app = createApp();
 const server = app.listen(env.PORT, () => {
   logger.info({ port: env.PORT, env: env.NODE_ENV }, 'Krikbuzz API listening');
   if (env.NODE_ENV !== 'test') {
-    void ensureDemoMatch()
+    void recoverPendingCompletedOvers()
+      .catch((err) => {
+        logger.warn(
+          { err: err instanceof Error ? err.message : 'Unknown' },
+          'Pending prediction recovery skipped',
+        );
+      })
+      .then(() => ensureDemoMatch())
       .then(() => simulatorManager.handleAction(DEMO_MATCH_ID, { action: 'start', intervalMs: 3000 }))
       .catch((err) => {
         logger.warn({ err: err instanceof Error ? err.message : 'Unknown' }, 'Demo match init skipped');

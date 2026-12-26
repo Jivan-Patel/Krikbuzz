@@ -20,14 +20,25 @@ export function PredictionPanel({ match }: PredictionPanelProps) {
     match.innings[match.innings.length - 1];
 
   const [oversStr, ballsStr] = (activeInnings?.overs ?? '0.0').split('.');
-  const completedOvers = Number(oversStr ?? 0);
+  const currentOver = Number(oversStr ?? 0);
   const ballsInCurrentOver = Number(ballsStr ?? 0);
+  const currentOverHasDeliveries = match.recentBalls.some(
+    (b) => b.over === currentOver && b.inningsId === activeInnings?.id,
+  );
   const targetOver =
-    completedOvers === 0 && ballsInCurrentOver === 0 ? 0 : completedOvers + 1;
+    ballsInCurrentOver > 0 || currentOverHasDeliveries ? currentOver + 1 : currentOver;
+  const isInOversLimit = targetOver < match.oversLimit;
   const isWindowOpen =
     match.status === 'live' &&
     Boolean(activeInnings && !activeInnings.isCompleted) &&
-    targetOver < match.oversLimit;
+    isInOversLimit;
+  const currentRuns = activeInnings?.runs ?? 0;
+
+  const bucketProjection = (bucket: PredictionBucket): string => {
+    if (bucket === '0-5') return `Score ${currentRuns}–${currentRuns + 5}`;
+    if (bucket === '6-10') return `Score ${currentRuns + 6}–${currentRuns + 10}`;
+    return `Score ${currentRuns + 11}+`;
+  };
 
   const myPredictionsQuery = useQuery({
     queryKey: ['match', match.id, 'predictions', 'me'],
@@ -65,16 +76,17 @@ export function PredictionPanel({ match }: PredictionPanelProps) {
             Over Prediction
           </h2>
           <p className="text-[11px] text-slate-500">
-            Inn {activeInnings?.inningsNumber ?? 1}, Over {targetOver + 1} • Exact 10 pts / Adj 3 pts
+            {isInOversLimit
+              ? `Inn ${activeInnings?.inningsNumber ?? 1}, Over ${targetOver + 1} • Exact 10 pts / Adj 3 pts`
+              : `Inn ${activeInnings?.inningsNumber ?? 1} • Final over underway`}
           </p>
         </div>
 
         <span
-          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold uppercase ${
-            isWindowOpen
-              ? 'bg-turf-50 text-turf-700 border border-turf-500/30'
-              : 'bg-paper-200 text-slate-600'
-          }`}
+          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold uppercase ${isWindowOpen
+            ? 'bg-turf-50 text-turf-700 border border-turf-500/30'
+            : 'bg-paper-200 text-slate-600'
+            }`}
         >
           {!isWindowOpen && <Lock className="w-3 h-3" aria-hidden="true" />}
           {isWindowOpen ? 'Open' : 'Locked'}
@@ -100,7 +112,12 @@ export function PredictionPanel({ match }: PredictionPanelProps) {
               </div>
             )}
 
-            {existingForTarget ? (
+            {!isInOversLimit ? (
+              <div className="rounded bg-paper-100 border border-paper-200 px-3.5 py-2.5 text-xs text-slate-600">
+                Final over of Innings {activeInnings?.inningsNumber ?? 1} is underway — no further
+                overs available to predict.
+              </div>
+            ) : existingForTarget ? (
               <div className="rounded bg-turf-50 border border-turf-500/30 px-3.5 py-2.5 flex items-center justify-between text-xs sm:text-sm">
                 <div className="flex items-center gap-2 text-turf-700 font-semibold">
                   <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -118,11 +135,15 @@ export function PredictionPanel({ match }: PredictionPanelProps) {
                   <button
                     key={bucket}
                     type="button"
+                    aria-label={`${bucket} runs`}
                     disabled={!isWindowOpen || submitMutation.isPending}
                     onClick={() => submitMutation.mutate(bucket)}
-                    className="py-2.5 px-2 rounded text-xs sm:text-sm font-bold bg-paper-100 hover:bg-turf-500 hover:text-white disabled:opacity-45 disabled:hover:bg-paper-100 disabled:hover:text-slate-700 text-slate-800 border border-paper-300 transition-colors"
+                    className="py-2 px-2 rounded bg-paper-100 hover:bg-turf-500 hover:text-white disabled:opacity-45 disabled:hover:bg-paper-100 disabled:hover:text-slate-700 text-slate-800 border border-paper-300 transition-colors flex flex-col items-center gap-0.5"
                   >
-                    {bucket} runs
+                    <span className="text-xs sm:text-sm font-bold">{bucket} runs</span>
+                    <span className="text-[10px] font-mono score-nums opacity-75">
+                      {bucketProjection(bucket)}
+                    </span>
                   </button>
                 ))}
               </div>
@@ -144,15 +165,14 @@ export function PredictionPanel({ match }: PredictionPanelProps) {
                         <strong className="text-slate-900">{p.bucket}</strong>
                       </span>
                       <span
-                        className={`font-mono score-nums font-bold ${
-                          p.status === 'evaluated'
-                            ? p.pointsAwarded > 0
-                              ? 'text-turf-600'
-                              : 'text-slate-400'
-                            : p.status === 'void'
-                              ? 'text-amber-600'
-                              : 'text-slate-500'
-                        }`}
+                        className={`font-mono score-nums font-bold ${p.status === 'evaluated'
+                          ? p.pointsAwarded > 0
+                            ? 'text-turf-600'
+                            : 'text-slate-400'
+                          : p.status === 'void'
+                            ? 'text-amber-600'
+                            : 'text-slate-500'
+                          }`}
                       >
                         {p.status === 'evaluated'
                           ? `+${p.pointsAwarded} pts`
