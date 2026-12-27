@@ -4,11 +4,19 @@ A full-stack, mobile-first real-time cricket match centre built with React, Expr
 
 ## Live URL & Verification Status
 
-- **Public Live URL:** Not yet deployed / no public URL provided in this workspace.
-- **What Is Verified:** All automated unit, integration (against `krikbuzz_test` PostgreSQL), multi-instance WebSocket (`50` clients across `2` `ws` instances `< 1s`), TypeScript (`typecheck`), ESLint (`lint`), and production build (`vite build` + `tsc`) checks pass locally.
+- **Frontend (Vercel):** https://krikbuzz-by-jivan.vercel.app/
+- **API (Render):** https://krikbuzz-ecju.onrender.com (`GET /api/health` → `200`, `GET /api/matches/demo` → `200`)
+- **Realtime WebSocket (Render):** https://krikbuzz-realtime.onrender.com (`GET /health` → `200`, `wss://krikbuzz-realtime.onrender.com/ws`)
+- **Worker (Render):** https://krikbuzz-worker.onrender.com
+- **What Is Verified Live:**
+  - `GET https://krikbuzz-ecju.onrender.com/api/health` (`200 {"status":"ok","db":"ok"}`), `GET /api/matches`, and `GET /api/matches/demo` (`200`).
+  - `GET https://krikbuzz-realtime.onrender.com/health` (`200 {"status":"ok"}`).
+  - `GET https://krikbuzz-by-jivan.vercel.app/` (`200 text/html`).
+  - 50 concurrent WebSocket clients on the live Render deployment (`node infra/scripts/verify-ws-50.mjs --url https://krikbuzz-ecju.onrender.com --ws-url https://krikbuzz-realtime.onrender.com --matchId demo --balls 3 --clients 50`): `3/3` balls (`87, 88, 89`), `0` missed balls, `13.65 ms` p95 spread, `17.84 ms` max spread.
+  - All automated unit, integration (against `krikbuzz_test` PostgreSQL), TypeScript (`typecheck`), ESLint (`lint`), and production build (`vite build` + `tsc`) checks pass locally.
 - **What Has NOT Been Verified Live:**
-  - End-to-end tests against a public `https://` / `wss://` deployment.
-  - Physical browser microphone input (`SpeechRecognition`) and Service Worker push/notification prompts on a real mobile device over HTTPS.
+  - Physical browser microphone input (`SpeechRecognition`) and Service Worker notification prompts on a real mobile device over HTTPS.
+  - Vercel direct deep-link SPA routing (`/matches/demo`) after adding `apps/web/vercel.json` (needs redeploy on Vercel).
 
 ---
 
@@ -108,7 +116,7 @@ pnpm lint
 pnpm -r --workspace-concurrency=1 test
 pnpm build
 # Against a live deployed URL:
-node infra/scripts/verify-ws-50.mjs --url https://your-domain.com --matchId demo --balls 3 --clients 50
+node infra/scripts/verify-ws-50.mjs --url https://krikbuzz-ecju.onrender.com --ws-url https://krikbuzz-realtime.onrender.com --matchId demo --balls 3 --clients 50
 ```
 
 ---

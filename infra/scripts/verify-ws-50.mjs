@@ -12,6 +12,7 @@
 function parseArgs(argv) {
   const opts = {
     url: process.env.PUBLIC_URL || 'https://localhost',
+    wsUrl: process.env.WS_URL || '',
     matchId: process.env.MATCH_ID || 'demo',
     clients: Number(process.env.CLIENTS || 50),
     balls: Number(process.env.EXPECTED_BALLS || 3),
@@ -23,6 +24,7 @@ function parseArgs(argv) {
     const val = argv[i + 1];
     if (!val) continue;
     if (key === '--url') opts.url = val;
+    if (key === '--ws-url') opts.wsUrl = val;
     if (key === '--matchId') opts.matchId = val;
     if (key === '--clients') opts.clients = Number(val);
     if (key === '--balls') opts.balls = Number(val);
@@ -34,7 +36,8 @@ function parseArgs(argv) {
 async function main() {
   const opts = parseArgs(process.argv);
   const base = opts.url.replace(/\/+$/, '');
-  const wsBase = base.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
+  const wsTarget = (opts.wsUrl || base).replace(/\/+$/, '');
+  const wsBase = wsTarget.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
 
   const matchRes = await fetch(`${base}/api/matches/${encodeURIComponent(opts.matchId)}`);
   if (!matchRes.ok) {
