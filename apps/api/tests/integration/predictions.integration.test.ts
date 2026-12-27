@@ -190,7 +190,7 @@ describe('Predictions & Leaderboards integration (PostgreSQL)', () => {
       totalPoints: 3,
       exactCount: 0,
       adjacentCount: 1,
-      accuracy: 0,
+      accuracy: 30,
     });
 
     // Verify global leaderboard

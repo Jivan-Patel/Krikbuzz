@@ -36,7 +36,7 @@ export function LeaderboardPage() {
           </span>
           <span className="font-mono score-nums font-bold">
             {lbQuery.data.currentUserEntry.totalPoints} pts (
-            {lbQuery.data.currentUserEntry.accuracy}% exact)
+            {lbQuery.data.currentUserEntry.accuracy}% accuracy)
           </span>
         </div>
       )}

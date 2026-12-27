@@ -2,9 +2,9 @@ import type { LeaderboardEntryDto, LeaderboardResponse } from '@krikbuzz/shared'
 import { prisma } from '../lib/prisma.js';
 import { AppError } from '../middleware/errorHandler.js';
 
-function computeAccuracy(exactCount: number, totalPredictions: number): number {
+function computeAccuracy(totalPoints: number, totalPredictions: number): number {
   if (totalPredictions <= 0) return 0;
-  return Math.round((exactCount / totalPredictions) * 100);
+  return Math.min(100, Math.round((totalPoints / (totalPredictions * 10)) * 100));
 }
 
 export async function getMatchLeaderboard(
@@ -41,7 +41,7 @@ export async function getMatchLeaderboard(
     totalPredictions: row.totalPredictions,
     exactCount: row.exactCount,
     adjacentCount: row.adjacentCount,
-    accuracy: computeAccuracy(row.exactCount, row.totalPredictions),
+    accuracy: computeAccuracy(row.totalPoints, row.totalPredictions),
   }));
 
   let currentUserEntry: LeaderboardEntryDto | null = null;
@@ -68,7 +68,7 @@ export async function getMatchLeaderboard(
         totalPredictions: userRow.totalPredictions,
         exactCount: userRow.exactCount,
         adjacentCount: userRow.adjacentCount,
-        accuracy: computeAccuracy(userRow.exactCount, userRow.totalPredictions),
+        accuracy: computeAccuracy(userRow.totalPoints, userRow.totalPredictions),
       };
     }
   }
@@ -100,7 +100,7 @@ export async function getGlobalLeaderboard(
     totalPredictions: row.totalPredictions,
     exactCount: row.exactCount,
     adjacentCount: row.adjacentCount,
-    accuracy: computeAccuracy(row.exactCount, row.totalPredictions),
+    accuracy: computeAccuracy(row.totalPoints, row.totalPredictions),
   }));
 
   let currentUserEntry: LeaderboardEntryDto | null = null;
@@ -126,7 +126,7 @@ export async function getGlobalLeaderboard(
         totalPredictions: userRow.totalPredictions,
         exactCount: userRow.exactCount,
         adjacentCount: userRow.adjacentCount,
-        accuracy: computeAccuracy(userRow.exactCount, userRow.totalPredictions),
+        accuracy: computeAccuracy(userRow.totalPoints, userRow.totalPredictions),
       };
     }
   }
