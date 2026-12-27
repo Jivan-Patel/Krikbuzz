@@ -565,16 +565,16 @@ export function MatchCentrePage() {
         {/* Right Column: Predictions, Ask, Chat, Match Leaderboard */}
         <div className="lg:col-span-5 space-y-4">
           <div className={mobileTab === 'predict' ? 'block' : 'hidden lg:block'}>
-            <PredictionPanel match={match} />
+            <PredictionPanel key={match.id} match={match} />
           </div>
           <div className={mobileTab === 'ask' ? 'block' : 'hidden lg:block'}>
-            <AskMatchPanel matchId={match.id} />
+            <AskMatchPanel key={match.id} matchId={match.id} />
           </div>
           <div className={mobileTab === 'chat' ? 'block' : 'hidden lg:block'}>
-            <MatchChatPanel matchId={match.id} />
+            <MatchChatPanel key={match.id} matchId={match.id} />
           </div>
           <div className={mobileTab === 'predict' ? 'block' : 'hidden lg:block'}>
-            <MatchLeaderboardPanel matchId={match.id} />
+            <MatchLeaderboardPanel key={match.id} matchId={match.id} />
           </div>
         </div>
       </div>

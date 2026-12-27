@@ -1,7 +1,7 @@
 import { useMutation } from '@tanstack/react-query';
 import { askMatchSchema, type AskMatchResponse } from '@krikbuzz/shared';
 import { Mic, MicOff, Send } from 'lucide-react';
-import { Fragment, useState, type FormEvent, type ReactNode } from 'react';
+import { Fragment, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { api, ApiClientError } from '../lib/api';
 import { useAuthStore } from '../store/auth';
@@ -11,7 +11,7 @@ interface SpeechRecognitionInstance {
   interimResults: boolean;
   maxAlternatives: number;
   onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-  onerror: (() => void) | null;
+  onerror: ((e: { error?: string }) => void) | null;
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
@@ -94,6 +94,7 @@ export function AskMatchPanel({ matchId }: AskMatchPanelProps) {
   const user = useAuthStore((s) => s.user);
   const [question, setQuestion] = useState('');
   const [listening, setListening] = useState(false);
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [result, setResult] = useState<AskMatchResponse | null>(null);
   const speechSupported = Boolean(getSpeechRecognition());
@@ -127,7 +128,12 @@ export function AskMatchPanel({ matchId }: AskMatchPanelProps) {
 
   const handleVoiceAsk = () => {
     const SpeechCtor = getSpeechRecognition();
-    if (!SpeechCtor || listening) return;
+    if (!SpeechCtor) return;
+    if (listening) {
+      recognitionRef.current?.stop();
+      setListening(false);
+      return;
+    }
     if (typeof window !== 'undefined' && window.isSecureContext === false) {
       setErrorMsg('Voice input requires HTTPS or localhost.');
       return;
@@ -135,6 +141,7 @@ export function AskMatchPanel({ matchId }: AskMatchPanelProps) {
     setErrorMsg(null);
     try {
       const recognition = new SpeechCtor();
+      recognitionRef.current = recognition;
       recognition.lang = 'en-IN';
       recognition.interimResults = false;
       recognition.maxAlternatives = 1;
@@ -145,15 +152,32 @@ export function AskMatchPanel({ matchId }: AskMatchPanelProps) {
           submitQuestion(transcript);
         }
       };
-      recognition.onerror = () => {
-        setErrorMsg('Voice recognition failed. Please try typing your question.');
+      recognition.onerror = (event) => {
+        const code = event?.error;
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          setErrorMsg(
+            'Microphone or browser speech service was blocked. Enable mic permission (or use Chrome/Edge if Brave blocks Web Speech) or type your question.',
+          );
+        } else if (code === 'network') {
+          setErrorMsg(
+            'Browser speech service is unreachable (Brave blocks Google Speech API by default). Try Chrome/Edge or type your question.',
+          );
+        } else if (code === 'no-speech') {
+          setErrorMsg('No speech detected. Please speak clearly and try again.');
+        } else if (code === 'audio-capture') {
+          setErrorMsg('No microphone found. Check your audio input device and try again.');
+        } else {
+          setErrorMsg('Voice recognition failed. Please try typing your question.');
+        }
         setListening(false);
       };
       recognition.onend = () => {
+        recognitionRef.current = null;
         setListening(false);
       };
       recognition.start();
     } catch {
+      recognitionRef.current = null;
       setErrorMsg('Voice recognition requires HTTPS or a supported browser.');
       setListening(false);
     }

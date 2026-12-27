@@ -366,4 +366,58 @@ describe('Predictions & Leaderboards integration (PostgreSQL)', () => {
     });
     expect(exactAfterRerun?.totalPoints).toBe(10);
   }, 30_000);
+
+  it('allows predicting on another live match after submitting a prediction on the first match', async () => {
+    const m1 = await request(app)
+      .post('/api/matches')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ teamA: 'India', teamB: 'Australia', oversLimit: 5 });
+    const match1Id = m1.body.match.id as string;
+    await request(app)
+      .post(`/api/matches/${match1Id}/simulate`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ action: 'start', intervalMs: 30000 });
+    await request(app)
+      .post(`/api/matches/${match1Id}/simulate`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ action: 'pause' });
+
+    const m2 = await request(app)
+      .post('/api/matches')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ teamA: 'England', teamB: 'Pakistan', oversLimit: 5 });
+    const match2Id = m2.body.match.id as string;
+    await request(app)
+      .post(`/api/matches/${match2Id}/simulate`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ action: 'start', intervalMs: 30000 });
+    await request(app)
+      .post(`/api/matches/${match2Id}/simulate`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ action: 'pause' });
+
+    const p1 = await request(app)
+      .post(`/api/matches/${match1Id}/predictions`)
+      .set('Authorization', `Bearer ${fan1Token}`)
+      .send({ innings: 1, over: 0, bucket: '0-5' });
+    expect(p1.status).toBe(201);
+
+    const p2 = await request(app)
+      .post(`/api/matches/${match2Id}/predictions`)
+      .set('Authorization', `Bearer ${fan1Token}`)
+      .send({ innings: 1, over: 0, bucket: '6-10' });
+    expect(p2.status).toBe(201);
+    expect(p2.body.prediction.matchId).toBe(match2Id);
+
+    const me1 = await request(app)
+      .get(`/api/matches/${match1Id}/predictions/me`)
+      .set('Authorization', `Bearer ${fan1Token}`);
+    const me2 = await request(app)
+      .get(`/api/matches/${match2Id}/predictions/me`)
+      .set('Authorization', `Bearer ${fan1Token}`);
+    expect(me1.body.predictions).toHaveLength(1);
+    expect(me1.body.predictions[0].bucket).toBe('0-5');
+    expect(me2.body.predictions).toHaveLength(1);
+    expect(me2.body.predictions[0].bucket).toBe('6-10');
+  });
 });

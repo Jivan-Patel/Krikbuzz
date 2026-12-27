@@ -284,4 +284,124 @@ describe('Phase 5 frontend predictions & leaderboards', () => {
 
     expect(screen.getByText(/Inn 1, Over 3/)).toBeInTheDocument();
   });
+
+  it('keeps other matches open for predictions when keyed by match id', async () => {
+    useAuthStore.getState().setAuth('fan-token', {
+      id: 'u1',
+      name: 'Fan One',
+      email: 'fan@example.com',
+      role: 'fan',
+    });
+    const { PredictionPanel } = await import('../src/components/PredictionPanel');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (url.includes('/matches/m1/predictions/me')) {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              predictions: [
+                {
+                  id: 'p1',
+                  userId: 'u1',
+                  matchId: 'm1',
+                  inningsNumber: 1,
+                  over: 0,
+                  bucket: '0-5',
+                  status: 'pending',
+                  actualRuns: null,
+                  pointsAwarded: 0,
+                  isExact: false,
+                  createdAt: new Date().toISOString(),
+                  evaluatedAt: null,
+                },
+              ],
+            }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ predictions: [] }),
+        });
+      }),
+    );
+
+    const makeMatch = (id: string) => ({
+      id,
+      title: `Match ${id}`,
+      teamA: 'Team A',
+      teamB: 'Team B',
+      status: 'live' as const,
+      source: 'SIMULATOR' as const,
+      tournament: null,
+      venue: null,
+      oversLimit: 5,
+      maxWickets: 10,
+      currentInnings: 1,
+      winner: null,
+      resultText: null,
+      simStatus: 'running' as const,
+      simIntervalMs: 3000,
+      syncEnabled: false,
+      lastSyncedAt: null,
+      syncError: null,
+      statusNote: null,
+      tossWinner: null,
+      tossChoice: null,
+      matchDate: null,
+      bbbAvailable: true,
+      chatEnabled: true,
+      innings: [
+        {
+          id: `${id}-inn1`,
+          inningsNumber: 1,
+          battingTeam: 'Team A',
+          bowlingTeam: 'Team B',
+          runs: 0,
+          wickets: 0,
+          overs: '0.0',
+          runRate: 0,
+          isCompleted: false,
+          targetRuns: null,
+          extrasTotal: 0,
+          wides: 0,
+          noBalls: 0,
+          byes: 0,
+          legByes: 0,
+          strikerName: 'A',
+          nonStrikerName: 'B',
+          bowlerName: 'C',
+          battingCard: [],
+          bowlingCard: [],
+        },
+      ],
+      recentBalls: [],
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <PredictionPanel key="m1" match={makeMatch('m1')} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Picked/i)).toBeInTheDocument();
+    });
+
+    rerender(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <PredictionPanel key="m2" match={makeMatch('m2')} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '0-5 runs' })).toBeEnabled();
+      expect(screen.getByText('Open')).toBeInTheDocument();
+    });
+  });
 });
